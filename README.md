@@ -65,4 +65,5 @@ Lossy encoding, animation, and metadata such as color profiles.
 ## License
 
 MIT or Apache 2.0, at your option. The code is original. The constant tables of the lossy format
-are the ones that its specification (RFC 6386) defines, with the values taken from libwebp.
+are the ones that its specification (RFC 6386) defines, with the values taken from libwebp,
+whose notice is in `LICENSE-LIBWEBP`.

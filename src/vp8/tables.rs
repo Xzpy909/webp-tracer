@@ -1,4 +1,6 @@
 //! Constants that the VP8 format (RFC 6386) defines.
+//!
+//! The values are taken from libwebp. See `LICENSE-LIBWEBP` for its license.
 
 /// Probabilities for coefficient tokens: by block type, band, context and place in the tree.
 pub type CoefficientProbabilities = [[[[u8; 11]; 3]; 8]; 4];
