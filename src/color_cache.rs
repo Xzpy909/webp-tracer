@@ -13,6 +13,12 @@ impl ColorCache {
         }
     }
 
+    /// The color at an index below the size of the cache.
+    #[inline]
+    pub fn get(&self, index: u16) -> u32 {
+        self.colors[usize::from(index)]
+    }
+
     /// Stores a color. Returns its index if it was already there.
     #[inline]
     pub fn insert(&mut self, color: u32) -> Option<u32> {

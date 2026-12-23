@@ -7,13 +7,11 @@ use crate::huffman::PrefixCode;
 use crate::lz77::{prefix_encode, use_color_cache, Matches, SearchLimits, Token};
 use crate::palette;
 use crate::pixel::{alpha, OPAQUE_BLACK};
-use crate::transform::{decorrelate_colors, predict_spatially, subtract_green, TileMap};
+use crate::transform::{
+    decorrelate_colors, predict_spatially, subtract_green, TileMap, COLOR_TRANSFORM,
+    PALETTE_TRANSFORM, PREDICTOR_TRANSFORM, SUBTRACT_GREEN_TRANSFORM,
+};
 use crate::Effort;
-
-const PREDICTOR_TRANSFORM: u32 = 0;
-const COLOR_TRANSFORM: u32 = 1;
-const SUBTRACT_GREEN_TRANSFORM: u32 = 2;
-const PALETTE_TRANSFORM: u32 = 3;
 
 /// What each [`Effort`] stands for.
 struct Settings {
