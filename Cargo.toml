@@ -1,0 +1,18 @@
+[package]
+name = "webp-tracer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "A lossless WebP encoder in pure Rust, with no dependencies and no unsafe code."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Xzpy909/webp-tracer"
+keywords = ["webp", "vp8l", "image", "encoder", "lossless"]
+categories = ["multimedia::images", "encoding"]
+exclude = [".github", "CLAUDE.md"]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[profile.test]
+opt-level = 2
