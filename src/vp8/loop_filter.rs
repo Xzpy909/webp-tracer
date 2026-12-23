@@ -16,132 +16,152 @@ pub struct Strength {
 /// The thresholds for one kind of edge.
 #[derive(Clone, Copy)]
 struct Limits {
-    edge: i32,
-    interior: i32,
+    edge: i16,
+    interior: i16,
     /// A step above this next to the edge counts as detail that has to stay.
-    detail: i32,
+    detail: i16,
 }
 
 /// Limits the value to the range of a signed byte.
-#[inline]
-fn signed(x: i32) -> i32 {
+#[inline(always)]
+fn signed(x: i16) -> i16 {
     x.clamp(-128, 127)
 }
 
-#[inline]
-fn pixel(x: i32) -> u8 {
+#[inline(always)]
+fn pixel(x: i16) -> u8 {
     x.clamp(0, 255) as u8
 }
 
-#[inline]
-fn is_step_small(p1: i32, p0: i32, q0: i32, q1: i32, limits: Limits) -> bool {
+#[inline(always)]
+fn is_step_small(p1: i16, p0: i16, q0: i16, q1: i16, limits: Limits) -> bool {
     4 * (p0 - q0).abs() + (p1 - q1).abs() <= limits.edge
 }
 
-/// Changes only the two pixels at the edge.
-#[inline]
-fn filter_narrow(p1: i32, p0: i32, q0: i32, q1: i32) -> [u8; 2] {
-    let a = 3 * (q0 - p0) + signed(p1 - q1);
-    let to_q = ((a + 4) >> 3).clamp(-16, 15);
-    let to_p = ((a + 3) >> 3).clamp(-16, 15);
-    [pixel(p0 + to_p), pixel(q0 - to_q)]
+/// How far to move the pixel after the edge back, and the one before it forward.
+#[inline(always)]
+fn narrow_steps(a: i16) -> (i16, i16) {
+    (((a + 4) >> 3).clamp(-16, 15), ((a + 3) >> 3).clamp(-16, 15))
 }
 
-/// Filters across an edge, given four pixels on each side of it. Returns the middle six.
+/// Filters across an edge at `N` places, given the lines of pixels parallel to it: four on each
+/// side. The first and the last line never change.
+///
+/// Everything is computed for every place and then selected, so that the compiler can use
+/// vector instructions.
 #[inline]
-fn filter_normal(pixels: [u8; 8], limits: Limits, is_outer: bool) -> Option<[u8; 6]> {
-    let [p3, p2, p1, p0, q0, q1, q2, q3] = pixels.map(i32::from);
-    let is_smooth = [p3 - p2, p2 - p1, p1 - p0, q3 - q2, q2 - q1, q1 - q0]
-        .iter()
-        .all(|d| d.abs() <= limits.interior);
-    if !is_smooth || !is_step_small(p1, p0, q0, q1, limits) {
-        return None;
+fn filter_normal<const N: usize>(lines: &mut [[u8; N]; 8], limits: Limits, is_outer: bool) {
+    let [l0, l1, l2, l3, l4, l5, l6, l7] = lines;
+    for i in 0..N {
+        let [p3, p2, p1, p0] = [l0[i], l1[i], l2[i], l3[i]].map(i16::from);
+        let [q0, q1, q2, q3] = [l4[i], l5[i], l6[i], l7[i]].map(i16::from);
+        let is_flat = |a: i16, b: i16| (a - b).abs() <= limits.interior;
+        let is_smooth = is_flat(p3, p2)
+            & is_flat(p2, p1)
+            & is_flat(p1, p0)
+            & is_flat(q3, q2)
+            & is_flat(q2, q1)
+            & is_flat(q1, q0)
+            & is_step_small(p1, p0, q0, q1, limits);
+        let has_detail = ((p1 - p0).abs() > limits.detail) | ((q1 - q0).abs() > limits.detail);
+
+        let step = 3 * (q0 - p0);
+        let step_with_sides = step + signed(p1 - q1);
+        // How much to move the three pixels on each side, from the edge outwards.
+        let (narrow_q, narrow_p) = narrow_steps(step_with_sides);
+        let (wide_q, wide_p) = if is_outer {
+            let a = signed(step_with_sides);
+            let steps = [27, 18, 9].map(|weight| (weight * a + 63) >> 7);
+            (steps, steps)
+        } else {
+            let (to_q, to_p) = narrow_steps(step);
+            let outside = (to_q + 1) >> 1;
+            ([to_q, outside, 0], [to_p, outside, 0])
+        };
+        let choose = |narrow: i16, wide: i16| {
+            let step = if has_detail { narrow } else { wide };
+            if is_smooth {
+                step
+            } else {
+                0
+            }
+        };
+        l1[i] = pixel(p2 + choose(0, wide_p[2]));
+        l2[i] = pixel(p1 + choose(0, wide_p[1]));
+        l3[i] = pixel(p0 + choose(narrow_p, wide_p[0]));
+        l4[i] = pixel(q0 - choose(narrow_q, wide_q[0]));
+        l5[i] = pixel(q1 - choose(0, wide_q[1]));
+        l6[i] = pixel(q2 - choose(0, wide_q[2]));
     }
-    let mut out = [
-        pixels[1], pixels[2], pixels[3], pixels[4], pixels[5], pixels[6],
-    ];
-    if (p1 - p0).abs() > limits.detail || (q1 - q0).abs() > limits.detail {
-        [out[2], out[3]] = filter_narrow(p1, p0, q0, q1);
-    } else if is_outer {
-        let a = signed(3 * (q0 - p0) + signed(p1 - q1));
-        let near = (27 * a + 63) >> 7;
-        let middle = (18 * a + 63) >> 7;
-        let far = (9 * a + 63) >> 7;
-        out = [
-            pixel(p2 + far),
-            pixel(p1 + middle),
-            pixel(p0 + near),
-            pixel(q0 - near),
-            pixel(q1 - middle),
-            pixel(q2 - far),
-        ];
-    } else {
-        let a = 3 * (q0 - p0);
-        let to_q = ((a + 4) >> 3).clamp(-16, 15);
-        let to_p = ((a + 3) >> 3).clamp(-16, 15);
-        let outside = (to_q + 1) >> 1;
-        out[1] = pixel(p1 + outside);
-        out[2] = pixel(p0 + to_p);
-        out[3] = pixel(q0 - to_q);
-        out[4] = pixel(q1 - outside);
-    }
-    Some(out)
 }
 
-/// Filters the edge to the left of `x`, for `length` rows from `y`.
-fn vertical_edge(
+/// Like [`filter_normal`], but with a simpler rule, two lines on each side and changes to the
+/// two lines at the edge only.
+#[inline]
+fn filter_simple<const N: usize>(lines: &mut [[u8; N]; 4], limits: Limits) {
+    let [l0, l1, l2, l3] = lines;
+    for i in 0..N {
+        let [p1, p0, q0, q1] = [l0[i], l1[i], l2[i], l3[i]].map(i16::from);
+        let (to_q, to_p) = narrow_steps(3 * (q0 - p0) + signed(p1 - q1));
+        let is_smooth = is_step_small(p1, p0, q0, q1, limits);
+        l1[i] = pixel(p0 + if is_smooth { to_p } else { 0 });
+        l2[i] = pixel(q0 - if is_smooth { to_q } else { 0 });
+    }
+}
+
+/// Runs a filter over the edge to the left of `x`, with `L / 2` pixels on each side, for `N` rows
+/// from `y`.
+#[inline]
+fn vertical_edge<const N: usize, const L: usize>(
     plane: &mut Plane,
     (x, y): (usize, usize),
-    length: usize,
-    limits: Limits,
-    is_outer: bool,
+    filter: impl Fn(&mut [[u8; N]; L]),
 ) {
-    let start = y * plane.stride + x - 4;
-    for row in plane.pixels[start..].chunks_mut(plane.stride).take(length) {
-        if let Some(pixels) = row.first_chunk_mut::<8>() {
-            if let Some(out) = filter_normal(*pixels, limits, is_outer) {
-                pixels[1..7].copy_from_slice(&out);
-            }
+    let start = y * plane.stride + x - L / 2;
+    let mut lines = [[0; N]; L];
+    let rows = plane.pixels[start..].chunks(plane.stride);
+    for (i, row) in rows.take(N).enumerate() {
+        for (line, &p) in lines.iter_mut().zip(&row[..L]) {
+            line[i] = p;
+        }
+    }
+    filter(&mut lines);
+    let rows = plane.pixels[start..].chunks_mut(plane.stride);
+    for (i, row) in rows.take(N).enumerate() {
+        for (line, p) in lines.iter().zip(&mut row[..L]) {
+            *p = line[i];
         }
     }
 }
 
-/// Splits off `N` rows of `length` pixels, the first of which starts at `start`.
-fn rows_from<const N: usize>(plane: &mut Plane, start: usize, length: usize) -> [&mut [u8]; N] {
-    let mut rows = plane.pixels[start..].chunks_mut(plane.stride);
-    std::array::from_fn(|_| match rows.next() {
-        Some(row) => &mut row[..length],
-        None => &mut [],
-    })
-}
-
-/// Filters the edge above `y`, for `length` columns from `x`.
-fn horizontal_edge(
+/// Runs a filter over the edge above `y`, with `L / 2` pixels on each side, for `N` columns from
+/// `x`.
+#[inline]
+fn horizontal_edge<const N: usize, const L: usize>(
     plane: &mut Plane,
     (x, y): (usize, usize),
-    length: usize,
-    limits: Limits,
-    is_outer: bool,
+    filter: impl Fn(&mut [[u8; N]; L]),
 ) {
-    let start = (y - 4) * plane.stride + x;
-    let rows: [&mut [u8]; 8] = rows_from(plane, start, length);
-    #[allow(clippy::needless_range_loop)] // `i` is a column of all the rows.
-    for i in 0..length {
-        let pixels = std::array::from_fn(|r| rows[r][i]);
-        if let Some(out) = filter_normal(pixels, limits, is_outer) {
-            for (r, p) in out.into_iter().enumerate() {
-                rows[r + 1][i] = p;
-            }
-        }
+    let start = (y - L / 2) * plane.stride + x;
+    let mut lines = [[0; N]; L];
+    let rows = plane.pixels[start..].chunks(plane.stride);
+    for (line, row) in lines.iter_mut().zip(rows) {
+        line.copy_from_slice(&row[..N]);
+    }
+    filter(&mut lines);
+    let rows = plane.pixels[start..].chunks_mut(plane.stride);
+    for (line, row) in lines.iter().zip(rows) {
+        row[..N].copy_from_slice(line);
     }
 }
 
-/// Filters all the edges of a macroblock in the three planes.
-pub fn filter_normally(planes: &mut [Plane; 3], mb_x: usize, mb_y: usize, strength: Strength) {
-    let level = i32::from(strength.level);
+/// The thresholds inside a macroblock and at its sides.
+fn limits(strength: Strength) -> (Limits, Limits) {
+    let level = i16::from(strength.level);
+    let interior = i16::from(strength.interior);
     let inner = Limits {
-        edge: 2 * (2 * level + i32::from(strength.interior)) + 1,
-        interior: strength.interior.into(),
+        edge: 2 * (2 * level + interior) + 1,
+        interior,
         detail: match level {
             40.. => 2,
             15.. => 1,
@@ -152,89 +172,51 @@ pub fn filter_normally(planes: &mut [Plane; 3], mb_x: usize, mb_y: usize, streng
         edge: inner.edge + 8,
         ..inner
     };
-    let sizes = [16, 8, 8];
-    let each = |planes: &mut [Plane; 3], f: &dyn Fn(&mut Plane, usize, usize, usize)| {
-        for (plane, size) in planes.iter_mut().zip(sizes) {
-            f(plane, mb_x * size, mb_y * size, size);
-        }
-    };
+    (inner, outer)
+}
+
+/// Filters the edges of a macroblock in one plane, where it has `N` pixels on each side.
+fn filter_plane<const N: usize>(plane: &mut Plane, mb_x: usize, mb_y: usize, strength: Strength) {
+    let (inner, outer) = limits(strength);
+    let (x, y) = (mb_x * N, mb_y * N);
+    let offsets = || (4..N).step_by(4).filter(|_| strength.inner_edges);
     if mb_x > 0 {
-        each(planes, &|p, x, y, size| {
-            vertical_edge(p, (x, y), size, outer, true)
-        });
+        vertical_edge::<N, 8>(plane, (x, y), |l| filter_normal(l, outer, true));
     }
-    if strength.inner_edges {
-        each(planes, &|p, x, y, size| {
-            for offset in (4..size).step_by(4) {
-                vertical_edge(p, (x + offset, y), size, inner, false);
-            }
-        });
+    for offset in offsets() {
+        vertical_edge::<N, 8>(plane, (x + offset, y), |l| filter_normal(l, inner, false));
     }
     if mb_y > 0 {
-        each(planes, &|p, x, y, size| {
-            horizontal_edge(p, (x, y), size, outer, true)
-        });
+        horizontal_edge::<N, 8>(plane, (x, y), |l| filter_normal(l, outer, true));
     }
-    if strength.inner_edges {
-        each(planes, &|p, x, y, size| {
-            for offset in (4..size).step_by(4) {
-                horizontal_edge(p, (x, y + offset), size, inner, false);
-            }
-        });
+    for offset in offsets() {
+        horizontal_edge::<N, 8>(plane, (x, y + offset), |l| filter_normal(l, inner, false));
     }
+}
+
+/// Filters all the edges of a macroblock in the three planes.
+pub fn filter_normally(planes: &mut [Plane; 3], mb_x: usize, mb_y: usize, strength: Strength) {
+    let [luma, u, v] = planes;
+    filter_plane::<16>(luma, mb_x, mb_y, strength);
+    filter_plane::<8>(u, mb_x, mb_y, strength);
+    filter_plane::<8>(v, mb_x, mb_y, strength);
 }
 
 /// Filters the edges of a macroblock in the luma plane only, with a simpler rule.
 pub fn filter_simply(luma: &mut Plane, mb_x: usize, mb_y: usize, strength: Strength) {
-    let inner = Limits {
-        edge: 2 * (2 * i32::from(strength.level) + i32::from(strength.interior)) + 1,
-        interior: 0,
-        detail: 0,
-    };
-    let outer = Limits {
-        edge: inner.edge + 8,
-        ..inner
-    };
+    let (inner, outer) = limits(strength);
     let (x, y) = (mb_x * 16, mb_y * 16);
-    let filter = |pixels: [u8; 4], limits: Limits| {
-        let [p1, p0, q0, q1] = pixels.map(i32::from);
-        is_step_small(p1, p0, q0, q1, limits).then(|| filter_narrow(p1, p0, q0, q1))
-    };
-    let vertical = |luma: &mut Plane, x: usize, limits: Limits| {
-        let start = y * luma.stride + x - 2;
-        for row in luma.pixels[start..].chunks_mut(luma.stride).take(16) {
-            if let Some(pixels) = row.first_chunk_mut::<4>() {
-                if let Some(out) = filter(*pixels, limits) {
-                    pixels[1..3].copy_from_slice(&out);
-                }
-            }
-        }
-    };
-    let horizontal = |luma: &mut Plane, y: usize, limits: Limits| {
-        let start = (y - 2) * luma.stride + x;
-        let rows: [&mut [u8]; 4] = rows_from(luma, start, 16);
-        #[allow(clippy::needless_range_loop)] // `i` is a column of all the rows.
-        for i in 0..16 {
-            if let Some([p, q]) = filter(std::array::from_fn(|r| rows[r][i]), limits) {
-                rows[1][i] = p;
-                rows[2][i] = q;
-            }
-        }
-    };
+    let offsets = || [4, 8, 12].into_iter().filter(|_| strength.inner_edges);
     if mb_x > 0 {
-        vertical(luma, x, outer);
+        vertical_edge::<16, 4>(luma, (x, y), |l| filter_simple(l, outer));
     }
-    if strength.inner_edges {
-        for offset in [4, 8, 12] {
-            vertical(luma, x + offset, inner);
-        }
+    for offset in offsets() {
+        vertical_edge::<16, 4>(luma, (x + offset, y), |l| filter_simple(l, inner));
     }
     if mb_y > 0 {
-        horizontal(luma, y, outer);
+        horizontal_edge::<16, 4>(luma, (x, y), |l| filter_simple(l, outer));
     }
-    if strength.inner_edges {
-        for offset in [4, 8, 12] {
-            horizontal(luma, y + offset, inner);
-        }
+    for offset in offsets() {
+        horizontal_edge::<16, 4>(luma, (x, y + offset), |l| filter_simple(l, inner));
     }
 }

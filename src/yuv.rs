@@ -2,39 +2,41 @@
 
 use crate::vp8::Plane;
 
-/// A color as a multiple of 1/64, limited to a byte.
-#[inline]
-fn to_byte(x: i32) -> u8 {
-    (x >> 6).clamp(0, 255) as u8
-}
-
-#[inline]
+/// Converts a color. All the steps fit in 16 bits, which lets vector instructions do many at once.
+#[inline(always)]
 fn to_rgb(y: u8, u: u8, v: u8) -> [u8; 3] {
-    let scale = |x: u8, factor: i32| (i32::from(x) * factor) >> 8;
+    let scale = |x: u8, factor: u16| {
+        let x = u16::from(x) << 8;
+        ((u32::from(x) * u32::from(factor)) >> 16) as u16
+    };
+    // The sums are multiples of 1/64. Subtracting last keeps them from going below zero.
+    let to_byte = |sum: u16, offset: u16| (sum.saturating_sub(offset) >> 6).min(255) as u8;
     let y = scale(y, 19077);
     [
-        to_byte(y + scale(v, 26149) - 14234),
-        to_byte(y - scale(u, 6419) - scale(v, 13320) + 8708),
-        to_byte(y + scale(u, 33050) - 17685),
+        to_byte(y + scale(v, 26149), 14234),
+        to_byte(y + 8708, scale(u, 6419) + scale(v, 13320)),
+        to_byte(y + scale(u, 33050), 17685),
     ]
 }
 
 /// Doubles the width of a chroma row, blended with the next closest row at a ratio of 3 to 1.
 fn upsample(near: &[u8], far: &[u8], out: &mut [u8]) {
-    let blend = |near: u8, far: u8| ((3 * u32::from(near) + u32::from(far) + 2) >> 2) as u8;
+    let blend = |near: u8, far: u8| ((3 * u16::from(near) + u16::from(far) + 2) >> 2) as u8;
     let last = near.len() - 1;
     out[0] = blend(near[0], far[0]);
-    let pairs = near.windows(2).zip(far.windows(2));
-    for ((near, far), out) in pairs.zip(out[1..].chunks_mut(2)) {
-        let [a, b, c, d] = [near[0], near[1], far[0], far[1]].map(u32::from);
-        // Weights of 9, 3, 3 and 1 sixteenths, rounded in two steps.
+    // Weights of 9, 3, 3 and 1 sixteenths, rounded in two steps.
+    let between = |a: u8, b: u8, c: u8, d: u8| {
+        let [a, b, c, d] = [a, b, c, d].map(u16::from);
         let sum = a + b + c + d + 8;
         let across = (sum + 2 * (b + c)) >> 3;
         let along = (sum + 2 * (a + d)) >> 3;
-        out[0] = ((across + a) >> 1) as u8;
-        if let Some(out) = out.get_mut(1) {
-            *out = ((along + b) >> 1) as u8;
-        }
+        [((across + a) >> 1) as u8, ((along + b) >> 1) as u8]
+    };
+    let lefts = near.iter().zip(far);
+    let rights = near[1..].iter().zip(&far[1..]);
+    let pairs = out[1..].chunks_exact_mut(2);
+    for ((out, (&a, &c)), (&b, &d)) in pairs.zip(lefts).zip(rights) {
+        out.copy_from_slice(&between(a, b, c, d));
     }
     if out.len() % 2 == 0 {
         out[2 * last + 1] = blend(near[last], far[last]);
@@ -64,17 +66,34 @@ pub fn write_rgb(
             upsample(line(near), line(far), row);
         }
         let luma = &planes[0].pixels[y * planes[0].stride..][..width];
-        let colors = luma.iter().zip(&chroma[0]).zip(&chroma[1]);
-        let colors = colors.map(|((&y, &u), &v)| to_rgb(y, u, v));
         // Separate loops for the two sizes, as the compiler makes them much faster.
         if bytes_per_pixel == 3 {
-            for (out, rgb) in out.chunks_exact_mut(3).zip(colors) {
-                out.copy_from_slice(&rgb);
-            }
+            write_row::<3>(luma, &chroma, out);
         } else {
-            for (out, rgb) in out.chunks_exact_mut(4).zip(colors) {
-                out[..3].copy_from_slice(&rgb);
-            }
+            write_row::<4>(luma, &chroma, out);
+        }
+    }
+}
+
+#[inline]
+fn write_row<const N: usize>(luma: &[u8], chroma: &[Vec<u8>; 2], out: &mut [u8]) {
+    const AT_ONCE: usize = 32;
+    let chroma = chroma[0].chunks(AT_ONCE).zip(chroma[1].chunks(AT_ONCE));
+    let blocks = luma.chunks(AT_ONCE).zip(chroma);
+    for ((luma, (u, v)), out) in blocks.zip(out.chunks_mut(AT_ONCE * N)) {
+        // Arrays of a fixed size, because the compiler does better with them.
+        let [y, u, v] = [luma, u, v].map(|part| {
+            let mut whole = [0; AT_ONCE];
+            whole[..part.len()].copy_from_slice(part);
+            whole
+        });
+        let (mut red, mut green, mut blue) = ([0; AT_ONCE], [0; AT_ONCE], [0; AT_ONCE]);
+        for i in 0..AT_ONCE {
+            [red[i], green[i], blue[i]] = to_rgb(y[i], u[i], v[i]);
+        }
+        let colors = red.iter().zip(&green).zip(&blue);
+        for (out, ((&r, &g), &b)) in out.chunks_exact_mut(N).zip(colors) {
+            (out[0], out[1], out[2]) = (r, g, b);
         }
     }
 }
