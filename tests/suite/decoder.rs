@@ -48,6 +48,105 @@ fn own_files_give_the_same_pixels() {
     }
 }
 
+/// The lossy files in `tests/data`, which libwebp made from generated images.
+fn lossy_file(name: &str) -> Vec<u8> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/data")
+        .join(name);
+    std::fs::read(path.with_extension("webp")).unwrap()
+}
+
+#[test]
+fn lossy_files_give_known_pixels() {
+    // The checksums (FNV-1a) are of the pixels that libwebp's `dwebp -nodither` gives.
+    #[rustfmt::skip]
+    let files = [
+        ("normal_filter", (93, 75), 0xfec08f6d874f9a2b),
+        ("simple_filter", (70, 81), 0x855c05cb83375a85),
+        ("partitions", (49, 130), 0x3e5cf9ea947ce447),
+        ("tiny", (1, 3), 0x918960653cf35e7f),
+        ("compressed_alpha", (87, 66), 0x45309c8d67a2035b),
+        ("raw_alpha", (41, 35), 0x34427197e764f578),
+    ];
+    for (name, size, checksum) in files {
+        let image = decode(&lossy_file(name)).unwrap();
+        assert_eq!((image.width, image.height), size, "{name}");
+        assert_eq!(
+            image.color_type == ColorType::Rgba8,
+            name.ends_with("alpha"),
+            "{name}"
+        );
+        let actual = image
+            .pixels
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325, |hash: u64, &byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+            });
+        assert_eq!(actual, checksum, "{name}");
+    }
+}
+
+fn write_pam(image: &Image, path: &Path) {
+    let mut pam = format!(
+        "P7\nWIDTH {}\nHEIGHT {}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n",
+        image.width, image.height
+    )
+    .into_bytes();
+    pam.extend_from_slice(&image.rgba);
+    std::fs::write(path, pam).unwrap();
+}
+
+fn run(program: &str, options: &str, input: &Path, output: &Path) {
+    let status = Command::new(program)
+        .args(options.split_whitespace())
+        .arg(input)
+        .arg("-o")
+        .arg(output)
+        .status()
+        .expect("the tools of libwebp should be installed");
+    assert!(status.success(), "{program} {options} {}", input.display());
+}
+
+/// Needs `cwebp` and `dwebp`, which come with libwebp: `cargo test -- --ignored`.
+#[test]
+#[ignore = "needs cwebp and dwebp from libwebp"]
+fn lossy_files_give_the_same_pixels_as_libwebp() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    for image in images() {
+        let [input, file, output] =
+            ["pam", "webp", "out"].map(|e| dir.join(format!("{}_lossy.{e}", image.name)));
+        write_pam(&image, &input);
+        for options in [
+            "-q 75",
+            "-q 8 -f 80 -sharpness 6 -alpha_filter best",
+            "-q 30 -nostrong -f 60 -alpha_q 40 -m 0",
+            "-q 98 -m 6 -alpha_method 0",
+        ] {
+            run("cwebp", &format!("-quiet {options}"), &input, &file);
+            let decoded = decode(&std::fs::read(&file).unwrap())
+                .unwrap_or_else(|e| panic!("{} {options}: {e}", image.name));
+            let format = match decoded.color_type {
+                ColorType::Rgb8 => "-ppm",
+                ColorType::Rgba8 => "-pam",
+            };
+            run(
+                "dwebp",
+                &format!("-quiet -nodither {format}"),
+                &file,
+                &output,
+            );
+            assert!(
+                std::fs::read(&output).unwrap().ends_with(&decoded.pixels),
+                "{} {options}: other pixels than libwebp",
+                image.name
+            );
+        }
+        for path in [input, file, output] {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+}
+
 /// Needs `cwebp`, the encoder that comes with libwebp: `cargo test -- --ignored`.
 #[test]
 #[ignore = "needs cwebp from libwebp"]
@@ -56,22 +155,10 @@ fn libwebp_files_give_the_same_pixels() {
     for image in images() {
         let input = dir.join(format!("{}_input.pam", image.name));
         let output = dir.join(format!("{}_output.webp", image.name));
-        let mut pam = format!(
-            "P7\nWIDTH {}\nHEIGHT {}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n",
-            image.width, image.height
-        )
-        .into_bytes();
-        pam.extend_from_slice(&image.rgba);
-        std::fs::write(&input, pam).unwrap();
+        write_pam(&image, &input);
         for (quality, method) in [("0", "0"), ("40", "2"), ("75", "4"), ("100", "6")] {
-            let status = Command::new("cwebp")
-                .args(["-quiet", "-lossless", "-exact", "-q", quality, "-m", method])
-                .arg(&input)
-                .arg("-o")
-                .arg(&output)
-                .status()
-                .expect("cwebp should be installed");
-            assert!(status.success());
+            let options = format!("-quiet -lossless -exact -q {quality} -m {method}");
+            run("cwebp", &options, &input, &output);
             check(
                 &image,
                 &std::fs::read(&output).unwrap(),
@@ -83,8 +170,15 @@ fn libwebp_files_give_the_same_pixels() {
     }
 }
 
-/// Small files that together use every transform, code groups and the color cache.
+/// Small files that together use most parts of both formats.
 fn samples() -> Vec<Vec<u8>> {
+    let lossy = [
+        "normal_filter",
+        "simple_filter",
+        "partitions",
+        "compressed_alpha",
+        "raw_alpha",
+    ];
     let names = [
         "colors3_",
         "colors17_",
@@ -97,19 +191,20 @@ fn samples() -> Vec<Vec<u8>> {
         .iter()
         .filter(|image| names.iter().any(|name| image.name.starts_with(name)))
         .map(|image| encoded(image, Effort::Default))
+        .chain(lossy.map(lossy_file))
         .collect()
 }
 
 #[test]
 fn files_cut_short_are_refused() {
     for file in samples() {
-        // The byte that may follow to make the length even does not matter.
-        let end = 20 + u32::from_le_bytes(file[16..20].try_into().unwrap()) as usize;
+        // The last byte may only be there to make the length even.
+        let end = file.len() - 1;
         for length in (0..end).step_by((end / 300).max(1)).chain([end - 1]) {
             let result = decode(&file[..length]).map(|_| "decoded");
             assert_eq!(result, Err(DecodeError::Truncated), "{length} of {end}");
         }
-        assert!(read_info(&file[..25]).is_ok());
+        assert!(read_info(&file[..end - 1]).is_ok());
     }
 }
 
@@ -199,7 +294,7 @@ fn the_extended_container_is_read() {
     ));
     let animated = error(&[(b"VP8X", &canvas(2, 3)), (b"ANIM", b"")]);
     assert_eq!(animated, DecodeError::Unsupported("animation"));
-    let lossy = error(&[(b"VP8 ", b"lossy")]);
-    assert_eq!(lossy, DecodeError::Unsupported("lossy compression"));
+    let too_short = error(&[(b"VP8 ", b"lossy")]);
+    assert!(matches!(too_short, DecodeError::Invalid(_)));
     assert_eq!(decode(b"\x89PNG\r\n\x1a\n0000"), Err(DecodeError::NotWebP));
 }

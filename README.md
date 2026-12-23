@@ -1,6 +1,6 @@
 # webp-tracer
 
-A lossless WebP encoder and decoder in pure Rust, with no dependencies and no `unsafe` code.
+A WebP decoder and lossless encoder in pure Rust, with no dependencies and no `unsafe` code.
 
 ```rust
 use webp_tracer::{decode, encode, ColorType, Effort};
@@ -9,13 +9,14 @@ let webp = encode(&pixels, width, height, ColorType::Rgba8, Effort::Default)?;
 let image = decode(&webp)?;
 ```
 
-The encoder takes 8-bit RGB or RGBA pixels and returns a complete `.webp` file. Every pixel is kept
-exactly, including the color of fully transparent ones.
+The encoder takes 8-bit RGB or RGBA pixels and returns a complete `.webp` file. Every pixel
+is kept exactly, including the color of fully transparent ones.
 
 `Effort` trades time for size: `Fast`, `Default` or `Best`.
 
-The decoder returns RGBA pixels, or RGB if the file is marked as having no transparency. A
-damaged file gives an error. A small file can hold a very large image, so check the size with
+The decoder reads lossy and lossless files, and gives the same pixels as libwebp
+without dithering. It returns RGBA pixels, or RGB if the file is marked as having no
+transparency. A damaged file gives an error. A small file can hold a very large image, so check the size with
 `read_info` before decoding files from people you don't trust.
 
 To try it on a file, convert the image to PPM or PAM first:
@@ -26,10 +27,10 @@ cargo run --release --example ppm2webp -- input.pam output.webp best
 cargo run --release --example webp2ppm -- output.webp output.ppm
 ```
 
-## Compared with libwebp
+## Lossless files compared with libwebp
 
-Total for 13 images: photos, gray photos, a logo with transparency, a scanned text, a
-1600x1200 screenshot and a 1600x2300 gray page. Measured on one 4-core cloud machine against
+Total for 13 images: photos, gray photos, a logo, a scanned text, a 1600x1200
+screenshot and a 1600x2300 gray page. Measured on one 4-core cloud machine against
 `cwebp` 1.3.2 with `-lossless -exact`. Both encoders used one thread.
 
 | Encoder | Size | Time |
@@ -47,6 +48,11 @@ gray page took 28 s, against 8 s for `cwebp -m 6`.
 Decoding the same 13 images, summed over the files from `cwebp -m 4`, `cwebp -m 6` and
 webp-tracer `Default`, took 0.36 s. `dwebp` 1.3.2 took 0.29 s for its decoding step.
 
+## Lossy files compared with libwebp
+
+Decoding ten images at qualities 75 and 5 took 0.32 s in total. `dwebp` 1.3.2 took 0.15 s for
+its decoding step.
+
 ## Tests
 
 `cargo test` checks every pixel with a small decoder written for the tests. To check with
@@ -54,8 +60,9 @@ libwebp as well, install its `cwebp` and `dwebp` tools and run `cargo test -- --
 
 ## Not included yet
 
-Lossy files, animation, and metadata such as color profiles.
+Lossy encoding, animation, and metadata such as color profiles.
 
 ## License
 
-MIT or Apache 2.0, at your option. Written from the public WebP lossless specification.
+MIT or Apache 2.0, at your option. The code is original. The constant tables of the lossy format
+are the ones that its specification (RFC 6386) defines, with the values taken from libwebp.
