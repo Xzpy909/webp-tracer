@@ -1,4 +1,5 @@
 /// Reads bits that were coded with an arithmetic coder, each with its own probability.
+#[derive(Clone)]
 pub struct BoolReader<'a> {
     data: &'a [u8],
     value: u64,
@@ -25,7 +26,8 @@ impl<'a> BoolReader<'a> {
         self.overrun
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn load(&mut self) {
         if let Some((bytes, rest)) = self.data.split_first_chunk::<8>() {
             // Seven of the eight bytes fit.
@@ -49,7 +51,7 @@ impl<'a> BoolReader<'a> {
     }
 
     /// Reads a bit that is zero with a probability of `probability / 256`.
-    #[inline]
+    #[inline(always)]
     pub fn read(&mut self, probability: u8) -> bool {
         if self.bits < 0 {
             self.load();
@@ -63,10 +65,28 @@ impl<'a> BoolReader<'a> {
             split + 1
         };
         // Bring the interval back to at least 128.
-        let shift = size.leading_zeros() - 24;
+        let shift = (size as u8).leading_zeros();
         self.range = (size << shift) - 1;
         self.bits -= shift as i32;
         bit
+    }
+
+    /// Gives the value or its negative, depending on a bit that is as often zero as one.
+    #[inline(always)]
+    pub fn read_sign(&mut self, value: i32) -> i32 {
+        if self.bits < 0 {
+            self.load();
+        }
+        // No branches, as nothing can guess where they would go.
+        let split = self.range >> 1;
+        let bit = u32::from((self.value >> self.bits) as u32 > split);
+        let mask = bit.wrapping_neg();
+        self.value -= u64::from((split + 1) & mask) << self.bits;
+        let size = split + 1 - (mask & (2 * split + 1 - self.range));
+        let shift = u32::from(size < 128);
+        self.range = (size << shift) - 1;
+        self.bits -= shift as i32;
+        (value ^ mask as i32) - mask as i32
     }
 
     #[inline]

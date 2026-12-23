@@ -1,6 +1,6 @@
 //! Sharing prefix codes between the tiles of an image that have similar statistics.
 
-use crate::histogram::Layout;
+use crate::histogram::{n_log_n, Layout};
 use crate::lz77::Token;
 
 /// Which group of prefix codes each square tile uses.
@@ -97,7 +97,6 @@ pub fn group_tiles(
     tile_bits: u32,
     max_groups: usize,
 ) -> Groups {
-    const ROUNDS: usize = 3;
     let tiles_wide = width.div_ceil(1 << tile_bits);
     let tile_count = tiles_wide * height.div_ceil(1 << tile_bits);
     let tiles = collect_tiles(tokens, layout, width, tile_bits, tile_count);
@@ -105,26 +104,59 @@ pub fn group_tiles(
     // Start from tiles that take a similar number of bits per symbol.
     let global = layout.count(tokens);
     let global_costs = layout.symbol_costs(&global);
-    let mut order: Vec<(f32, usize)> = tiles
+    let [.., alpha, _] = layout.alphabets();
+    let mut order: Vec<(usize, f32, usize)> = tiles
         .iter()
         .enumerate()
         .map(|(i, tile)| {
             let symbols: u32 = tile.symbols.iter().map(|s| s.1).sum();
-            (tile.cost(&global_costs) / symbols.max(1) as f32, i)
+            let bits = tile.cost(&global_costs) / symbols.max(1) as f32;
+            // Tiles with a single value of alpha come first, because it takes no bits for them.
+            let alphas = tile
+                .symbols
+                .iter()
+                .filter(|s| alpha.contains(&(s.0 as usize)));
+            (alphas.count().min(2), bits, i)
         })
         .collect();
-    order.sort_by(|a, b| a.0.total_cmp(&b.0));
+    order.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
     let seeds = max_groups.min(tile_count);
     let mut of_tile = vec![0; tile_count];
-    for (rank, &(_, tile)) in order.iter().enumerate() {
+    for (rank, &(_, _, tile)) in order.iter().enumerate() {
         of_tile[tile] = rank * seeds / tile_count;
     }
 
-    // Then move each tile to the group that codes it best.
     let mut counts = count_groups(&tiles, &of_tile, seeds, layout);
+    for _ in 0..2 {
+        move_tiles(&tiles, &mut of_tile, &mut counts, &global, layout);
+        merge_groups(&mut counts, &mut of_tile, layout);
+    }
+    if counts.len() == 1 {
+        return Groups::single(global);
+    }
+    Groups {
+        tile_bits,
+        tiles_wide,
+        of_tile,
+        counts,
+    }
+}
+
+/// Moves each tile to the group that codes it best, a few times over.
+fn move_tiles(
+    tiles: &[Tile],
+    of_tile: &mut [usize],
+    counts: &mut Vec<Vec<u32>>,
+    global: &[u32],
+    layout: Layout,
+) {
+    const ROUNDS: usize = 3;
     for _ in 0..ROUNDS {
-        let costs: Vec<Vec<f32>> = counts.iter().map(|c| layout.symbol_costs(c)).collect();
-        for (tile, group) in tiles.iter().zip(&mut of_tile) {
+        let costs: Vec<Vec<f32>> = counts
+            .iter()
+            .map(|c| layout.smoothed_costs(c, global))
+            .collect();
+        for (tile, group) in tiles.iter().zip(of_tile.iter_mut()) {
             let mut best = tile.cost(&costs[*group]);
             for (candidate, table) in costs.iter().enumerate() {
                 let cost = tile.cost(table);
@@ -134,7 +166,7 @@ pub fn group_tiles(
                 }
             }
         }
-        counts = count_groups(&tiles, &of_tile, seeds, layout);
+        *counts = count_groups(tiles, of_tile, counts.len(), layout);
         // Drop the empty groups and renumber the rest. A tile left in an empty group has no
         // symbols of its own, so it can go anywhere.
         let mut kept = 0;
@@ -153,17 +185,6 @@ pub fn group_tiles(
         of_tile.iter_mut().for_each(|g| *g = numbers[*g]);
         counts.retain(|c| c.iter().any(|&n| n > 0));
     }
-
-    merge_groups(&mut counts, &mut of_tile, layout);
-    if counts.len() == 1 {
-        return Groups::single(global);
-    }
-    Groups {
-        tile_bits,
-        tiles_wide,
-        of_tile,
-        counts,
-    }
 }
 
 fn count_groups(tiles: &[Tile], of_tile: &[usize], groups: usize, layout: Layout) -> Vec<Vec<u32>> {
@@ -177,12 +198,19 @@ fn count_groups(tiles: &[Tile], of_tile: &[usize], groups: usize, layout: Layout
 /// Joins the two groups that save the most by sharing codes, until no pair saves anything.
 fn merge_groups(counts: &mut Vec<Vec<u32>>, of_tile: &mut [usize], layout: Layout) {
     let sum = |a: &[u32], b: &[u32]| -> Vec<u32> { a.iter().zip(b).map(|(a, b)| a + b).collect() };
+    // Fewer groups also make the map of the tiles smaller, as far as it can be compressed.
+    let mut sizes = vec![0; counts.len()];
+    of_tile.iter().for_each(|&group| sizes[group] += 1);
+    let map_saving = |a: u32, b: u32| 0.7 * (n_log_n(a + b) - n_log_n(a) - n_log_n(b));
     let mut costs: Vec<f64> = counts.iter().map(|c| layout.cost(c)).collect();
     // `savings[b][a]` for each pair with `a < b`.
     let mut savings: Vec<Vec<f64>> = (0..counts.len())
         .map(|b| {
             (0..b)
-                .map(|a| costs[a] + costs[b] - layout.cost(&sum(&counts[a], &counts[b])))
+                .map(|a| {
+                    let joined = layout.cost(&sum(&counts[a], &counts[b]));
+                    costs[a] + costs[b] - joined + map_saving(sizes[a], sizes[b])
+                })
                 .collect()
         })
         .collect();
@@ -205,6 +233,8 @@ fn merge_groups(counts: &mut Vec<Vec<u32>>, of_tile: &mut [usize], layout: Layou
         counts[a] = sum(&counts[a], &counts[b]);
         counts.swap_remove(b);
         costs.swap_remove(b);
+        sizes[a] += sizes[b];
+        sizes.swap_remove(b);
         for group in of_tile.iter_mut() {
             if *group == b {
                 *group = a;
@@ -222,7 +252,8 @@ fn merge_groups(counts: &mut Vec<Vec<u32>>, of_tile: &mut [usize], layout: Layou
         costs[a] = layout.cost(&counts[a]);
         for other in (0..counts.len()).filter(|&o| o != a) {
             let joined = layout.cost(&sum(&counts[a], &counts[other]));
-            savings[a.max(other)][a.min(other)] = costs[a] + costs[other] - joined;
+            savings[a.max(other)][a.min(other)] =
+                costs[a] + costs[other] - joined + map_saving(sizes[a], sizes[other]);
         }
     }
 }

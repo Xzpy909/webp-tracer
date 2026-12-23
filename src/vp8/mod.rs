@@ -346,6 +346,29 @@ fn read_coefficients(
     first: usize,
     block: &mut Block,
 ) -> usize {
+    // A copy can stay in registers, which makes this much faster.
+    let mut local = bits.clone();
+    let end = read_all(
+        &mut local,
+        bands,
+        neighbours_with_coefficients,
+        steps,
+        first,
+        block,
+    );
+    *bits = local;
+    end
+}
+
+#[inline(always)]
+fn read_all(
+    bits: &mut BoolReader,
+    bands: &[[[u8; 11]; 3]; 8],
+    neighbours_with_coefficients: usize,
+    steps: [i32; 2],
+    first: usize,
+    block: &mut Block,
+) -> usize {
     let mut context = neighbours_with_coefficients;
     let mut at = first;
     while at < 16 {
@@ -367,7 +390,7 @@ fn read_coefficients(
             context = 1;
             1
         };
-        let value = if bits.read_flag() { -value } else { value };
+        let value = bits.read_sign(value);
         block[ZIGZAG[at]] = (value * steps[usize::from(at > 0)]) as i16;
         at += 1;
     }

@@ -28,7 +28,25 @@ impl PrefixCode {
         if used.len() <= 2 && used.iter().all(|&s| s < 256) {
             return write_simple(&used, counts.len(), out);
         }
-        let lengths = code_lengths(counts, MAX_CODE_LENGTH);
+        // Making similar counts equal can save more in the description than it costs.
+        let size = |lengths: &[u8]| {
+            let mut description = BitWriter::default();
+            write_normal(lengths, &mut description);
+            let symbols = counts.iter().zip(lengths);
+            description.len()
+                + symbols
+                    .map(|(&c, &l)| c as usize * usize::from(l))
+                    .sum::<usize>()
+        };
+        let mut lengths = code_lengths(counts, MAX_CODE_LENGTH);
+        let mut smallest = size(&lengths);
+        for tolerance in [0.0, 0.7, 1.4] {
+            let smoothed = code_lengths(&smooth(counts, tolerance), MAX_CODE_LENGTH);
+            let size = size(&smoothed);
+            if size < smallest {
+                (lengths, smallest) = (smoothed, size);
+            }
+        }
         write_normal(&lengths, out);
         PrefixCode::from_lengths(&lengths)
     }
@@ -48,6 +66,38 @@ impl PrefixCode {
         }
         PrefixCode { words }
     }
+}
+
+/// Replaces stretches of similar counts with their average.
+///
+/// `tolerance` is how far a count can be off, compared with the square root of the average.
+fn smooth(counts: &[u32], tolerance: f32) -> Vec<u32> {
+    let mut out = Vec::with_capacity(counts.len());
+    while out.len() < counts.len() {
+        let rest = &counts[out.len()..];
+        let (mut sum, mut length) = (0, 0);
+        for &count in rest {
+            let average = if length == 0 {
+                count as f32
+            } else {
+                sum as f32 / length as f32
+            };
+            if (count as f32 - average).abs() >= 1.0 + tolerance * average.sqrt() {
+                break;
+            }
+            sum += count;
+            length += 1;
+        }
+        if length < 4 {
+            out.push(rest[0]);
+        } else {
+            let average = (sum + length / 2) / length;
+            // A symbol that is used needs a code.
+            let average = if sum > 0 { average.max(1) } else { 0 };
+            out.resize(out.len() + length as usize, average);
+        }
+    }
+    out
 }
 
 fn write_simple(used: &[usize], alphabet: usize, out: &mut BitWriter) -> PrefixCode {

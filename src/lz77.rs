@@ -114,12 +114,12 @@ fn match_length(pixels: &[u32], from: usize, at: usize, known: usize) -> usize {
     let known = known.min(limit);
     let earlier = &pixels[from + known..from + limit];
     let later = &pixels[at + known..at + limit];
-    known
-        + earlier
-            .iter()
-            .zip(later)
-            .position(|(a, b)| a != b)
-            .unwrap_or(limit - known)
+    // Whole chunks at a time first, which the compiler turns into wide comparisons.
+    const CHUNK: usize = 8;
+    let chunks = earlier.chunks_exact(CHUNK).zip(later.chunks_exact(CHUNK));
+    let same = CHUNK * chunks.take_while(|(a, b)| a == b).count();
+    let rest = earlier[same..].iter().zip(&later[same..]);
+    known + same + rest.take_while(|(a, b)| a == b).count()
 }
 
 /// Matches carry over from one pixel to the next, one shorter, without comparing again.
@@ -150,6 +150,8 @@ impl Matches {
         };
 
         let mut near_lengths = [0usize; 2];
+        // How many pixels after the current one have the same color.
+        let mut run = 0usize;
         for at in 0..n {
             let mut best_near = Match::default();
             for (distance, length) in [1, width].into_iter().zip(&mut near_lengths) {
@@ -174,13 +176,21 @@ impl Matches {
                 best = best_near;
             }
             if at + 1 < n {
-                let pair = u64::from(pixels[at]) << 32 | u64::from(pixels[at + 1]);
+                // Inside a run of one color, only places with as much of the run left are of use.
+                run = match_length(pixels, at, at + 1, run.saturating_sub(1));
+                let next = if run == 0 { pixels[at + 1] } else { run as u32 };
+                let pair = u64::from(pixels[at]) << 32 | u64::from(next);
                 let hash = pair.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - HASH_BITS);
                 let head = &mut heads[hash as usize];
                 let mut candidate = *head;
                 chain[at] = *head;
                 *head = at as u32;
-                let mut tries = limits.chain;
+                // Beating a match that is already long is rare, and comparing takes long.
+                let mut tries = if best.length < 32 {
+                    limits.chain
+                } else {
+                    limits.chain / 4
+                };
                 while candidate != NONE && tries > 0 && (best.length as usize) < limits.good_length
                 {
                     let from = candidate as usize;
@@ -192,7 +202,9 @@ impl Matches {
                     if at + probe >= n {
                         break;
                     }
-                    if pixels[from + probe] == pixels[at + probe] {
+                    if pixels[from + probe] == pixels[at + probe]
+                        && pixels[from + probe / 2] == pixels[at + probe / 2]
+                    {
                         let found = Match {
                             length: match_length(pixels, from, at, 0) as u32,
                             distance: (at - from) as u32,

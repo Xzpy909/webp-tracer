@@ -59,15 +59,15 @@ screenshot and a 1600x2300 gray page. Measured on one 4-core cloud machine again
 
 | Encoder | Size | Time |
 |---|---:|---:|
-| webp-tracer `Fast` | 4,378,272 | 2.8 s |
-| webp-tracer `Default` | 4,227,538 | 5.7 s |
-| webp-tracer `Best` | 4,122,892 | 52.8 s |
+| webp-tracer `Fast` | 4,361,314 | 3.4 s |
+| webp-tracer `Default` | 4,198,288 | 6.3 s |
+| webp-tracer `Best` | 4,090,928 | 40.1 s |
 | cwebp `-q 25 -m 1` | 4,485,464 | 1.2 s |
-| cwebp `-q 75 -m 4` | 4,214,286 | 2.5 s |
-| cwebp `-q 100 -m 6` | 4,120,244 | 60.9 s |
+| cwebp `-q 75 -m 4` | 4,214,286 | 2.6 s |
+| cwebp `-q 100 -m 6` | 4,120,244 | 69.2 s |
 
-Results differ between images. `Best` can be slow on large pages with repeating patterns: the
-gray page took 28 s, against 8 s for `cwebp -m 6`.
+Results differ between images. The scanned text is 4% larger with `Best` than with `cwebp -m 6`,
+and the largest photo is 3% smaller.
 
 Decoding the same 13 images, summed over the files from `cwebp -m 4`, `cwebp -m 6` and
 webp-tracer `Default`, took 0.36 s. `dwebp` 1.3.2 took 0.29 s for its decoding step.
@@ -76,8 +76,8 @@ webp-tracer `Default`, took 0.36 s. `dwebp` 1.3.2 took 0.29 s for its decoding s
 
 ### Decoding
 
-Decoding ten images at qualities 75 and 5 took 0.32 s in total. `dwebp` 1.3.2 took 0.15 s for
-its decoding step.
+Decoding the 11 images below at qualities 75 and 90 took 0.31 s in total. `dwebp` 1.3.2 took 0.24 s
+for its decoding step.
 
 ### Encoding
 

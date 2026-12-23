@@ -6,7 +6,7 @@ use crate::histogram::{entropy_bits, Layout};
 use crate::huffman::PrefixCode;
 use crate::lz77::{prefix_encode, use_color_cache, Matches, SearchLimits, Token};
 use crate::palette;
-use crate::pixel::{alpha, OPAQUE_BLACK};
+use crate::pixel::{alpha, blue, green, red, OPAQUE_BLACK};
 use crate::transform::{
     decorrelate_colors, predict_spatially, subtract_green, TileMap, COLOR_TRANSFORM,
     PALETTE_TRANSFORM, PREDICTOR_TRANSFORM, SUBTRACT_GREEN_TRANSFORM,
@@ -226,19 +226,27 @@ fn candidates(pixels: &[u32], width: usize, height: usize, settings: &Settings) 
     let color_tile_bits = tile_bits.max(5);
     let mut list = Vec::new();
 
-    if let Some(sorted) = palette::collect(pixels) {
-        list.push(Candidate::with_palette(pixels, width, &sorted));
-        list.push(
-            Candidate::with_palette(pixels, width, &sorted).predict(height, tile_bits, settings),
-        );
+    let palette = palette::collect(pixels);
+    let has_palette = palette.is_some();
+    if let Some(sorted) = palette {
+        let mut palettes = vec![sorted];
         if settings.try_all {
-            let mut similar = sorted;
+            let mut similar = palettes[0].clone();
             palette::sort_by_similarity(&mut similar);
-            list.push(Candidate::with_palette(pixels, width, &similar));
+            if similar != palettes[0] {
+                palettes.push(similar);
+            }
+        }
+        for palette in palettes {
+            list.push(Candidate::with_palette(pixels, width, &palette));
             list.push(
-                Candidate::with_palette(pixels, width, &similar)
+                Candidate::with_palette(pixels, width, &palette)
                     .predict(height, tile_bits, settings),
             );
+        }
+        // The index of a gray value works as well as the value itself.
+        if pixels.iter().all(|&p| is_opaque_gray(p)) {
+            return list;
         }
     } else {
         list.push(plain());
@@ -250,7 +258,9 @@ fn candidates(pixels: &[u32], width: usize, height: usize, settings: &Settings) 
             .decorrelate(height, color_tile_bits),
     );
     if settings.try_all {
-        list.push(plain().subtract_green());
+        if !has_palette {
+            list.push(plain().subtract_green());
+        }
         list.push(
             plain()
                 .predict(height, tile_bits, settings)
@@ -258,6 +268,10 @@ fn candidates(pixels: &[u32], width: usize, height: usize, settings: &Settings) 
         );
     }
     list
+}
+
+fn is_opaque_gray(p: u32) -> bool {
+    alpha(p) == 255 && red(p) == green(p) && blue(p) == green(p)
 }
 
 /// The smallest tile size, at least `min_bits`, that gives no more than `max_tiles` tiles.
