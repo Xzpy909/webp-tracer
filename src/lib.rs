@@ -1,4 +1,4 @@
-//! A lossless WebP encoder and decoder in pure Rust, with no dependencies and no unsafe code.
+//! A WebP decoder and lossless encoder in pure Rust, with no dependencies and no unsafe code.
 //!
 //! ```
 //! use webp_tracer::{decode, encode, ColorType, Effort};
@@ -13,8 +13,9 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! Every pixel is kept exactly, including the color of fully transparent ones.
+//! The encoder keeps every pixel exactly, including the color of fully transparent ones.
 
+mod alpha;
 mod bit_reader;
 mod bit_writer;
 mod cluster;
@@ -30,7 +31,10 @@ mod palette;
 mod pixel;
 mod prefix_table;
 mod transform;
+mod vp8;
+mod yuv;
 
+use container::{Contents, ImageData};
 use std::fmt;
 
 /// The largest width or height a WebP image can have.
@@ -190,22 +194,43 @@ pub fn read_info(file: &[u8]) -> Result<Info, DecodeError> {
     container::read_info(file)
 }
 
-/// Decodes a lossless WebP file.
+/// Decodes a WebP file, lossy or lossless. Animations are not supported yet.
+///
+/// Lossy images get the same pixels as from libwebp with its default settings.
 ///
 /// See [`read_info`] for a way to refuse images that are too large.
 pub fn decode(file: &[u8]) -> Result<Image, DecodeError> {
-    let (info, data) = container::unwrap_riff(file)?;
-    let argb = decoder::decode_vp8l(data)?;
+    let Contents { info, data, .. } = container::unwrap_riff(file)?;
     let color_type = if info.has_alpha {
         ColorType::Rgba8
     } else {
         ColorType::Rgb8
     };
-    let mut pixels = vec![0; argb.len() * color_type.bytes_per_pixel()];
-    match color_type {
-        ColorType::Rgb8 => write_pixels(&argb, &mut pixels, |[_, r, g, b]| [r, g, b]),
-        ColorType::Rgba8 => write_pixels(&argb, &mut pixels, |[a, r, g, b]| [r, g, b, a]),
-    }
+    let size = color_type.bytes_per_pixel();
+    let (width, height) = (info.width as usize, info.height as usize);
+    let pixels = match data {
+        ImageData::Lossless(stream) => {
+            let argb = decoder::decode_vp8l(stream)?;
+            let mut pixels = vec![0; argb.len() * size];
+            match color_type {
+                ColorType::Rgb8 => write_pixels(&argb, &mut pixels, |[_, r, g, b]| [r, g, b]),
+                ColorType::Rgba8 => write_pixels(&argb, &mut pixels, |[a, r, g, b]| [r, g, b, a]),
+            }
+            pixels
+        }
+        ImageData::Lossy { frame, alpha } => {
+            let planes = vp8::decode_frame(frame)?;
+            let mut pixels = vec![255; width * height * size];
+            yuv::write_rgb(&planes, width, height, &mut pixels, size);
+            if let Some(alpha) = alpha {
+                let alpha = alpha::decode_alpha(alpha, width, height)?;
+                for (pixel, alpha) in pixels.chunks_exact_mut(4).zip(alpha) {
+                    pixel[3] = alpha;
+                }
+            }
+            pixels
+        }
+    };
     Ok(Image {
         width: info.width,
         height: info.height,

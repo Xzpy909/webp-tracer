@@ -5,7 +5,7 @@ use crate::color_cache::ColorCache;
 use crate::inverse::{add_green, add_predictions, correlate_colors, look_up_colors};
 use crate::lz77::NEAR_OFFSETS;
 use crate::palette::packing_bits;
-use crate::pixel::{add, OPAQUE_BLACK};
+use crate::pixel::{add, green, OPAQUE_BLACK};
 use crate::prefix_table::PrefixTable;
 use crate::transform::{
     TileMap, COLOR_TRANSFORM, PALETTE_TRANSFORM, PREDICTOR_TRANSFORM, SUBTRACT_GREEN_TRANSFORM,
@@ -50,9 +50,26 @@ pub fn read_header(bits: &mut BitReader) -> Result<Info, DecodeError> {
 pub fn decode_vp8l(data: &[u8]) -> Result<Vec<u32>, DecodeError> {
     let mut bits = BitReader::new(data);
     let info = read_header(&mut bits)?;
-    let height = info.height as usize;
+    read_stream(&mut bits, info.width as usize, info.height as usize)
+}
+
+/// Decodes the alpha channel of a lossy image, a stream without a header.
+pub fn decode_alpha_stream(
+    data: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<Vec<u8>, DecodeError> {
+    let pixels = read_stream(&mut BitReader::new(data), width, height)?;
+    Ok(pixels.into_iter().map(|p| green(p) as u8).collect())
+}
+
+fn read_stream(
+    bits: &mut BitReader,
+    full_width: usize,
+    height: usize,
+) -> Result<Vec<u32>, DecodeError> {
     // The width of the stored image, which packing makes smaller.
-    let mut width = info.width as usize;
+    let mut width = full_width;
 
     let mut transforms: Vec<Transform> = Vec::new();
     let mut seen = [false; 4];
@@ -62,13 +79,13 @@ pub fn decode_vp8l(data: &[u8]) -> Result<Vec<u32>, DecodeError> {
             return Err(DecodeError::Invalid("a transform is used twice"));
         }
         transforms.push(match kind {
-            PREDICTOR_TRANSFORM => Transform::Predictors(read_map(&mut bits, width, height)?),
-            COLOR_TRANSFORM => Transform::Colors(read_map(&mut bits, width, height)?),
+            PREDICTOR_TRANSFORM => Transform::Predictors(read_map(bits, width, height)?),
+            COLOR_TRANSFORM => Transform::Colors(read_map(bits, width, height)?),
             SUBTRACT_GREEN_TRANSFORM => Transform::SubtractGreen,
             _ => {
                 debug_assert_eq!(kind, PALETTE_TRANSFORM);
                 let count = bits.read(8) as usize + 1;
-                let mut colors = read_image(&mut bits, count, 1, false)?;
+                let mut colors = read_image(bits, count, 1, false)?;
                 let mut previous = 0;
                 for color in &mut colors {
                     previous = add(*color, previous);
@@ -84,7 +101,7 @@ pub fn decode_vp8l(data: &[u8]) -> Result<Vec<u32>, DecodeError> {
         });
     }
 
-    let mut pixels = read_image(&mut bits, width, height, true)?;
+    let mut pixels = read_image(bits, width, height, true)?;
     for transform in transforms.iter().rev() {
         match transform {
             Transform::Predictors(map) => add_predictions(&mut pixels, width, map),
