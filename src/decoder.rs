@@ -34,6 +34,7 @@ pub fn read_header(bits: &mut BitReader) -> Result<Info, DecodeError> {
         width: bits.read(14) + 1,
         height: bits.read(14) + 1,
         has_alpha: bits.read_flag(),
+        is_animated: false,
     };
     let version = bits.read(3);
     bits.check()?;

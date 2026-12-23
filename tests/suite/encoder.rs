@@ -4,7 +4,7 @@ use crate::images::{image, images, Image};
 use crate::reference_decoder;
 use std::path::Path;
 use std::process::Command;
-use webp_tracer::{encode, ColorType, Effort, EncodeError, MAX_DIMENSION};
+use webp_tracer::{decode, encode, encode_lossy, ColorType, Effort, EncodeError, MAX_DIMENSION};
 
 const EFFORTS: [Effort; 3] = [Effort::Fast, Effort::Default, Effort::Best];
 
@@ -90,7 +90,11 @@ fn bad_input_is_refused() {
     for (width, height) in [(0, 1), (1, 0), (MAX_DIMENSION + 1, 1), (1, u32::MAX)] {
         assert_eq!(
             try_size(width, height, 4),
-            EncodeError::InvalidDimensions { width, height }
+            EncodeError::InvalidDimensions {
+                width,
+                height,
+                max: MAX_DIMENSION
+            }
         );
     }
     for actual in [0, 15, 17] {
@@ -99,6 +103,116 @@ fn bad_input_is_refused() {
             try_size(2, 2, actual),
             EncodeError::WrongBufferLength { expected, actual }
         );
+    }
+}
+
+/// The average squared error of the colors, where they are visible.
+fn color_error(image: &Image, decoded: &[u8], bytes_per_pixel: usize) -> f64 {
+    let mut sum = 0;
+    let mut count = 0;
+    let pairs = image
+        .rgba
+        .chunks_exact(4)
+        .zip(decoded.chunks_exact(bytes_per_pixel));
+    for (a, b) in pairs.filter(|(a, _)| a[3] > 0) {
+        sum += (0..3)
+            .map(|i| u64::from(a[i].abs_diff(b[i])).pow(2))
+            .sum::<u64>();
+        count += 3;
+    }
+    sum as f64 / f64::from(count.max(1))
+}
+
+#[test]
+fn lossy_files_decode_to_a_similar_image() {
+    for image in images() {
+        // Colors that change from pixel to pixel cannot be kept with chroma of half the size.
+        let is_smooth = ["flat", "soft_alpha", "gray_page", "one_color", "smooth"]
+            .iter()
+            .any(|name| image.name.starts_with(name));
+        for (quality, limit) in [(0.0, 3000.0), (75.0, 60.0), (100.0, 12.0)] {
+            for effort in EFFORTS {
+                let (w, h) = (image.width, image.height);
+                let file = encode_lossy(&image.rgba, w, h, ColorType::Rgba8, quality, effort);
+                let decoded = decode(&file.unwrap()).unwrap();
+                let what = format!("{} {quality} {effort:?}", image.name);
+                assert_eq!((decoded.width, decoded.height), (w, h), "{what}");
+                let has_alpha = image.rgba.chunks_exact(4).any(|p| p[3] != 255);
+                assert_eq!(decoded.color_type == ColorType::Rgba8, has_alpha, "{what}");
+                if has_alpha {
+                    let pairs = image
+                        .rgba
+                        .chunks_exact(4)
+                        .zip(decoded.pixels.chunks_exact(4));
+                    assert!(
+                        pairs.into_iter().all(|(a, b)| a[3] == b[3]),
+                        "{what}: alpha changed"
+                    );
+                }
+                if is_smooth {
+                    let size = decoded.color_type.bytes_per_pixel();
+                    let error = color_error(&image, &decoded.pixels, size);
+                    assert!(error < limit, "{what}: error {error}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bad_lossy_input_is_refused() {
+    let try_lossy = |width, quality| {
+        let pixels = vec![0; width as usize * 3];
+        encode_lossy(&pixels, width, 1, ColorType::Rgb8, quality, Effort::Fast)
+    };
+    for quality in [-1.0, 100.5, f32::NAN] {
+        assert_eq!(try_lossy(1, quality), Err(EncodeError::InvalidQuality));
+    }
+    assert!(try_lossy(MAX_DIMENSION - 1, 50.0).is_ok());
+    let error = try_lossy(MAX_DIMENSION, 50.0).unwrap_err();
+    assert!(matches!(
+        error,
+        EncodeError::InvalidDimensions { max: 16383, .. }
+    ));
+}
+
+/// Needs `dwebp`: `cargo test -- --ignored`.
+#[test]
+#[ignore = "needs dwebp from libwebp"]
+fn libwebp_decodes_lossy_files_to_the_same_pixels() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    for image in images() {
+        for (quality, effort) in [
+            (5.0, Effort::Default),
+            (60.0, Effort::Best),
+            (95.0, Effort::Fast),
+        ] {
+            let path = dir.join(format!("{}_{quality}.webp", image.name));
+            let (w, h) = (image.width, image.height);
+            let file = encode_lossy(&image.rgba, w, h, ColorType::Rgba8, quality, effort).unwrap();
+            std::fs::write(&path, &file).unwrap();
+            let decoded = decode(&file).unwrap();
+            let format = match decoded.color_type {
+                ColorType::Rgb8 => "-ppm",
+                ColorType::Rgba8 => "-pam",
+            };
+            let output = Command::new("dwebp")
+                .args(["-quiet", "-nodither", format, "-o", "-", "--"])
+                .arg(&path)
+                .output()
+                .expect("dwebp should be installed");
+            assert!(
+                output.status.success(),
+                "{}: libwebp refused the file",
+                path.display()
+            );
+            assert!(
+                output.stdout.ends_with(&decoded.pixels),
+                "{}",
+                path.display()
+            );
+            std::fs::remove_file(path).unwrap();
+        }
     }
 }
 

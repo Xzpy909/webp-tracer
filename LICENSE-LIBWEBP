@@ -1,5 +1,6 @@
 The constant tables in src/vp8/tables.rs have their values taken from libwebp
-(https://chromium.googlesource.com/webm/libwebp), which has this license:
+(https://chromium.googlesource.com/webm/libwebp), and the quality curve in
+src/vp8/encoder.rs follows it. libwebp has this license:
 
 Copyright (c) 2010, Google Inc. All rights reserved.
 

@@ -5,6 +5,22 @@
 /// Probabilities for coefficient tokens: by block type, band, context and place in the tree.
 pub type CoefficientProbabilities = [[[[u8; 11]; 3]; 8]; 4];
 
+/// The kinds of tokens for the size of a coefficient: the smallest size of each kind, and the
+/// probabilities of the bits that follow to tell which one it is.
+pub const TOKENS: [(i32, &[u8]); 11] = [
+    (0, &[]),
+    (1, &[]),
+    (2, &[]),
+    (3, &[]),
+    (4, &[]),
+    (5, &[159]),
+    (7, &[165, 145]),
+    (11, &[173, 148, 140]),
+    (19, &[176, 155, 140, 135]),
+    (35, &[180, 157, 141, 134, 130]),
+    (67, &[254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129]),
+];
+
 /// The step sizes for the first coefficient of a block, by quantizer index.
 #[rustfmt::skip]
 pub const DC_STEPS: [u16; 128] = [

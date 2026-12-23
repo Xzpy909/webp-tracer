@@ -1,29 +1,53 @@
 # webp-tracer
 
-A WebP decoder and lossless encoder in pure Rust, with no dependencies and no `unsafe` code.
+A WebP encoder and decoder in pure Rust, lossy and lossless, with no dependencies and no `unsafe`
+code.
 
 ```rust
-use webp_tracer::{decode, encode, ColorType, Effort};
+use webp_tracer::{decode, encode, encode_lossy, ColorType, Effort};
 
 let webp = encode(&pixels, width, height, ColorType::Rgba8, Effort::Default)?;
+let smaller = encode_lossy(&pixels, width, height, ColorType::Rgba8, 75.0, Effort::Default)?;
 let image = decode(&webp)?;
 ```
 
-The encoder takes 8-bit RGB or RGBA pixels and returns a complete `.webp` file. Every pixel
-is kept exactly, including the color of fully transparent ones.
+Both encoders take 8-bit RGB or RGBA pixels and return a complete `.webp` file. `encode` keeps every
+pixel exactly, including the color of fully transparent ones. `encode_lossy` takes a quality from
+0 to 100, on about the same scale as libwebp, and keeps only the alpha channel exactly.
 
 `Effort` trades time for size: `Fast`, `Default` or `Best`.
 
 The decoder reads lossy and lossless files, and gives the same pixels as libwebp
 without dithering. It returns RGBA pixels, or RGB if the file is marked as having no
-transparency. A damaged file gives an error. A small file can hold a very large image, so check the size with
-`read_info` before decoding files from people you don't trust.
+transparency. A damaged file gives an error. A small file can hold a very large image, so check
+the size with `read_info` before decoding files from people you don't trust.
+
+Animations are made and read frame by frame. Every frame that you add or get is the whole picture,
+as RGBA pixels. The encoder stores only the area that changes.
+
+```rust
+use webp_tracer::{Animation, AnimationEncoder, Compression, Effort};
+
+let mut encoder = AnimationEncoder::new(width, height, 0)?; // 0 plays forever
+encoder.add_frame(&first, 100, Compression::Lossless, Effort::Default)?; // for 100 ms
+encoder.add_frame(&second, 100, Compression::Lossy(75.0), Effort::Default)?;
+let webp = encoder.finish()?;
+
+for frame in Animation::open(&webp)?.frames() {
+    let frame = frame?;
+    show(&frame.pixels, frame.duration);
+}
+```
+
+`read_metadata` gets the color profile, EXIF and XMP of a file. `write_metadata` replaces or removes
+them without compressing the image again. The decoder does not apply color profiles.
 
 To try it on a file, convert the image to PPM or PAM first:
 
 ```
 ffmpeg -i input.png input.pam
 cargo run --release --example ppm2webp -- input.pam output.webp best
+cargo run --release --example ppm2webp -- input.pam lossy.webp default 75
 cargo run --release --example webp2ppm -- output.webp output.ppm
 ```
 
@@ -50,20 +74,39 @@ webp-tracer `Default`, took 0.36 s. `dwebp` 1.3.2 took 0.29 s for its decoding s
 
 ## Lossy files compared with libwebp
 
+### Decoding
+
 Decoding ten images at qualities 75 and 5 took 0.32 s in total. `dwebp` 1.3.2 took 0.15 s for
 its decoding step.
+
+### Encoding
+
+Averages over 11 images (photos, a scan, a logo, a screenshot and a gray page) at qualities 30, 50,
+75 and 90. The sizes compare files of equal quality with those of `cwebp -m 4`, by PSNR and by
+SSIM (BD-rate). Negative is smaller.
+
+| Encoder | Size at equal PSNR | Size at equal SSIM | Time |
+|---|---:|---:|---:|
+| webp-tracer `Fast` | -1.1% | +3.0% | 1.1x |
+| webp-tracer `Default` | -4.8% | +0.1% | 5x |
+| webp-tracer `Best` | -5.7% | -0.9% | 17x |
+| cwebp `-m 4` | 0 | 0 | 1x |
+| cwebp `-m 4 -sns 0` | -2.3% | +3.0% | 1x |
+| cwebp `-m 6` | -2.4% | -0.3% | 2x |
+
+Neither number says how the images look. The encoder is not tuned for the eye yet, and at equal
+SSIM the screenshot is 12% larger than with `cwebp`.
 
 ## Tests
 
 `cargo test` checks every pixel with a small decoder written for the tests. To check with
-libwebp as well, install its `cwebp` and `dwebp` tools and run `cargo test -- --ignored`.
+libwebp as well, install its command line tools and run `cargo test -- --ignored`.
 
-## Not included yet
-
-Lossy encoding, animation, and metadata such as color profiles.
+Animations are compared frame by frame with libwebp's `anim_dump`, in both directions.
 
 ## License
 
 MIT or Apache 2.0, at your option. The code is original. The constant tables of the lossy format
-are the ones that its specification (RFC 6386) defines, with the values taken from libwebp,
+are the ones that its specification (RFC 6386) defines, with the values taken from libwebp.
+The curve from quality to quantizer also follows libwebp,
 whose notice is in `LICENSE-LIBWEBP`.

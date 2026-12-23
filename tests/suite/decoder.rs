@@ -86,7 +86,7 @@ fn lossy_files_give_known_pixels() {
     }
 }
 
-fn write_pam(image: &Image, path: &Path) {
+pub fn write_pam(image: &Image, path: &Path) {
     let mut pam = format!(
         "P7\nWIDTH {}\nHEIGHT {}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n",
         image.width, image.height
@@ -96,15 +96,23 @@ fn write_pam(image: &Image, path: &Path) {
     std::fs::write(path, pam).unwrap();
 }
 
-fn run(program: &str, options: &str, input: &Path, output: &Path) {
-    let status = Command::new(program)
-        .args(options.split_whitespace())
-        .arg(input)
-        .arg("-o")
-        .arg(output)
-        .status()
+/// Runs a tool of libwebp.
+pub fn run(program: &str, arguments: &[&str]) {
+    let output = Command::new(program)
+        .args(arguments)
+        .output()
         .expect("the tools of libwebp should be installed");
-    assert!(status.success(), "{program} {options} {}", input.display());
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "{program} {arguments:?}: {message}"
+    );
+}
+
+fn convert(program: &str, options: &str, input: &Path, output: &Path) {
+    let mut arguments: Vec<&str> = options.split_whitespace().collect();
+    arguments.extend([input.to_str().unwrap(), "-o", output.to_str().unwrap()]);
+    run(program, &arguments);
 }
 
 /// Needs `cwebp` and `dwebp`, which come with libwebp: `cargo test -- --ignored`.
@@ -122,14 +130,14 @@ fn lossy_files_give_the_same_pixels_as_libwebp() {
             "-q 30 -nostrong -f 60 -alpha_q 40 -m 0",
             "-q 98 -m 6 -alpha_method 0",
         ] {
-            run("cwebp", &format!("-quiet {options}"), &input, &file);
+            convert("cwebp", &format!("-quiet {options}"), &input, &file);
             let decoded = decode(&std::fs::read(&file).unwrap())
                 .unwrap_or_else(|e| panic!("{} {options}: {e}", image.name));
             let format = match decoded.color_type {
                 ColorType::Rgb8 => "-ppm",
                 ColorType::Rgba8 => "-pam",
             };
-            run(
+            convert(
                 "dwebp",
                 &format!("-quiet -nodither {format}"),
                 &file,
@@ -158,7 +166,7 @@ fn libwebp_files_give_the_same_pixels() {
         write_pam(&image, &input);
         for (quality, method) in [("0", "0"), ("40", "2"), ("75", "4"), ("100", "6")] {
             let options = format!("-quiet -lossless -exact -q {quality} -m {method}");
-            run("cwebp", &options, &input, &output);
+            convert("cwebp", &options, &input, &output);
             check(
                 &image,
                 &std::fs::read(&output).unwrap(),
@@ -247,7 +255,7 @@ fn random_streams_do_not_panic() {
     }
 }
 
-fn riff(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+pub fn riff(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
     let mut body = b"WEBP".to_vec();
     for (name, data) in chunks {
         body.extend_from_slice(*name);
@@ -279,6 +287,7 @@ fn the_extended_container_is_read() {
         width: 3,
         height: 1,
         has_alpha: true,
+        is_animated: false,
     };
     assert_eq!(read_info(&file), Ok(info));
     assert_eq!(decode(&file).unwrap().pixels, pixels);
@@ -293,7 +302,7 @@ fn the_extended_container_is_read() {
         DecodeError::Invalid(_)
     ));
     let animated = error(&[(b"VP8X", &canvas(2, 3)), (b"ANIM", b"")]);
-    assert_eq!(animated, DecodeError::Unsupported("animation"));
+    assert!(matches!(animated, DecodeError::Unsupported(_)));
     let too_short = error(&[(b"VP8 ", b"lossy")]);
     assert!(matches!(too_short, DecodeError::Invalid(_)));
     assert_eq!(decode(b"\x89PNG\r\n\x1a\n0000"), Err(DecodeError::NotWebP));

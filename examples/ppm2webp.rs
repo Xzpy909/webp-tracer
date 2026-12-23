@@ -1,17 +1,26 @@
 //! Encodes a binary PPM (P6) or RGBA PAM (P7) file, and prints the size and time.
 //!
-//! `cargo run --release --example ppm2webp -- input.ppm output.webp [fast|default|best]`
+//! `cargo run --release --example ppm2webp -- input.ppm output.webp [fast|default|best] [quality]`
+//!
+//! With a quality from 0 to 100 the file is lossy, otherwise lossless.
 
 use std::error::Error;
 use std::time::Instant;
-use webp_tracer::{encode, ColorType, Effort};
+use webp_tracer::{encode, encode_lossy, ColorType, Effort};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (input, output, effort) = match args.as_slice() {
-        [input, output] => (input, output, "default"),
-        [input, output, effort] => (input, output, effort.as_str()),
-        _ => return Err("usage: ppm2webp <input.ppm|input.pam> <output.webp> [effort]".into()),
+    let (input, output, effort, quality) = match args.as_slice() {
+        [input, output] => (input, output, "default", None),
+        [input, output, effort] => (input, output, effort.as_str(), None),
+        [input, output, effort, quality] => {
+            (input, output, effort.as_str(), Some(quality.parse()?))
+        }
+        _ => {
+            return Err(
+                "usage: ppm2webp <input.ppm|input.pam> <output.webp> [effort] [quality]".into(),
+            )
+        }
     };
     let effort = match effort {
         "fast" => Effort::Fast,
@@ -23,7 +32,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let file = std::fs::read(input)?;
     let (width, height, color_type, pixels) = parse(&file).ok_or("not a supported PPM or PAM")?;
     let start = Instant::now();
-    let webp = encode(pixels, width, height, color_type, effort)?;
+    let webp = match quality {
+        Some(quality) => encode_lossy(pixels, width, height, color_type, quality, effort)?,
+        None => encode(pixels, width, height, color_type, effort)?,
+    };
     let time = start.elapsed();
     std::fs::write(output, &webp)?;
     println!("{} bytes in {:.3} s", webp.len(), time.as_secs_f64());
