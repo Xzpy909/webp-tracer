@@ -22,6 +22,26 @@ without dithering. It returns RGBA pixels, or RGB if the file is marked as havin
 transparency. A damaged file gives an error. A small file can hold a very large image, so check
 the size with `read_info` before decoding files from people you don't trust.
 
+Animations are made and read frame by frame. Every frame that you add or get is the whole picture,
+as RGBA pixels. The encoder stores only the area that changes.
+
+```rust
+use webp_tracer::{Animation, AnimationEncoder, Compression, Effort};
+
+let mut encoder = AnimationEncoder::new(width, height, 0)?; // 0 plays forever
+encoder.add_frame(&first, 100, Compression::Lossless, Effort::Default)?; // for 100 ms
+encoder.add_frame(&second, 100, Compression::Lossy(75.0), Effort::Default)?;
+let webp = encoder.finish()?;
+
+for frame in Animation::open(&webp)?.frames() {
+    let frame = frame?;
+    show(&frame.pixels, frame.duration);
+}
+```
+
+`read_metadata` gets the color profile, EXIF and XMP of a file. `write_metadata` replaces or removes
+them without compressing the image again. The decoder does not apply color profiles.
+
 To try it on a file, convert the image to PPM or PAM first:
 
 ```
@@ -80,11 +100,9 @@ SSIM the screenshot is 12% larger than with `cwebp`.
 ## Tests
 
 `cargo test` checks every pixel with a small decoder written for the tests. To check with
-libwebp as well, install its `cwebp` and `dwebp` tools and run `cargo test -- --ignored`.
+libwebp as well, install its command line tools and run `cargo test -- --ignored`.
 
-## Not included yet
-
-Animation, and metadata such as color profiles.
+Animations are compared frame by frame with libwebp's `anim_dump`, in both directions.
 
 ## License
 
