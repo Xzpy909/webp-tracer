@@ -3,6 +3,12 @@
 use crate::histogram::{entropy_bits, n_log_n};
 use crate::pixel::{alpha, average, blue, distance, green, map3, red, sub, OPAQUE_BLACK};
 
+// The numbers that stand for the transforms in the file.
+pub const PREDICTOR_TRANSFORM: u32 = 0;
+pub const COLOR_TRANSFORM: u32 = 1;
+pub const SUBTRACT_GREEN_TRANSFORM: u32 = 2;
+pub const PALETTE_TRANSFORM: u32 = 3;
+
 /// Subtracts the green value from red and blue.
 pub fn subtract_green(pixels: &mut [u32]) {
     for p in pixels {
@@ -62,8 +68,8 @@ impl TileCost {
 const PREDICTORS: u32 = 14;
 
 /// Predicts a pixel from its neighbours: left, top, top right and top left.
-#[inline]
-fn predict(mode: u32, l: u32, t: u32, tr: u32, tl: u32) -> u32 {
+#[inline(always)]
+pub fn predict(mode: u32, l: u32, t: u32, tr: u32, tl: u32) -> u32 {
     match mode {
         0 => OPAQUE_BLACK,
         1 => l,
@@ -187,7 +193,7 @@ pub fn predict_spatially(
 
 /// The part of a channel that is explained by another one, for a signed multiplier.
 #[inline]
-fn color_delta(multiplier: i8, value: u8) -> u8 {
+pub fn color_delta(multiplier: i8, value: u8) -> u8 {
     ((i32::from(multiplier) * i32::from(value as i8)) >> 5) as u8
 }
 

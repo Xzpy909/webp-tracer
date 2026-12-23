@@ -24,6 +24,14 @@ pub const fn sub(a: u32, b: u32) -> u32 {
     alpha_green | red_blue
 }
 
+/// Adds each channel modulo 256.
+#[inline]
+pub const fn add(a: u32, b: u32) -> u32 {
+    let alpha_green = (a & 0xff00_ff00).wrapping_add(b & 0xff00_ff00) & 0xff00_ff00;
+    let red_blue = (a & 0x00ff_00ff).wrapping_add(b & 0x00ff_00ff) & 0x00ff_00ff;
+    alpha_green | red_blue
+}
+
 /// Averages each channel, rounding down.
 #[inline]
 pub const fn average(a: u32, b: u32) -> u32 {

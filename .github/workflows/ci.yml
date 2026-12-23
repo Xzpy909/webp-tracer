@@ -17,5 +17,5 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
-      - name: Check every pixel with libwebp
-        run: cargo test --test round_trip -- --ignored
+      - name: Compare with libwebp
+        run: cargo test -- --ignored

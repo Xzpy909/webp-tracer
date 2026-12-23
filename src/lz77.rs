@@ -10,7 +10,7 @@ const HASH_BITS: u32 = 16;
 
 /// The offsets, left and up, that have the 120 shortest distance codes.
 #[rustfmt::skip]
-const NEAR_OFFSETS: [(i8, u8); 120] = [
+pub const NEAR_OFFSETS: [(i8, u8); 120] = [
     (0, 1), (1, 0), (1, 1), (-1, 1), (0, 2), (2, 0), (1, 2), (-1, 2), (2, 1), (-2, 1),
     (2, 2), (-2, 2), (0, 3), (3, 0), (1, 3), (-1, 3), (3, 1), (-3, 1), (2, 3), (-2, 3),
     (3, 2), (-3, 2), (0, 4), (4, 0), (1, 4), (-1, 4), (4, 1), (-4, 1), (3, 3), (-3, 3),

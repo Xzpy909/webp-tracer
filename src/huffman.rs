@@ -4,9 +4,9 @@ use crate::bit_writer::BitWriter;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-const MAX_CODE_LENGTH: u8 = 15;
+pub const MAX_CODE_LENGTH: u8 = 15;
 const MAX_CODE_LENGTH_CODE_LENGTH: u8 = 7;
-const CODE_LENGTH_ORDER: [usize; 19] = [
+pub const CODE_LENGTH_ORDER: [usize; 19] = [
     17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
 ];
 

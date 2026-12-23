@@ -1,26 +1,34 @@
-//! A lossless WebP encoder in pure Rust, with no dependencies and no unsafe code.
+//! A lossless WebP encoder and decoder in pure Rust, with no dependencies and no unsafe code.
 //!
 //! ```
-//! use webp_tracer::{encode, ColorType, Effort};
+//! use webp_tracer::{decode, encode, ColorType, Effort};
 //!
 //! // Two pixels: one red, one half-transparent blue.
 //! let pixels = [255, 0, 0, 255, 0, 0, 255, 128];
 //! let webp = encode(&pixels, 2, 1, ColorType::Rgba8, Effort::Default)?;
-//! assert_eq!(&webp[..4], b"RIFF");
-//! # Ok::<(), webp_tracer::EncodeError>(())
+//!
+//! let image = decode(&webp)?;
+//! assert_eq!((image.width, image.height), (2, 1));
+//! assert_eq!(image.pixels, pixels);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
 //! Every pixel is kept exactly, including the color of fully transparent ones.
 
+mod bit_reader;
 mod bit_writer;
 mod cluster;
 mod color_cache;
+mod container;
+mod decoder;
 mod encoder;
 mod histogram;
 mod huffman;
+mod inverse;
 mod lz77;
 mod palette;
 mod pixel;
+mod prefix_table;
 mod transform;
 
 use std::fmt;
@@ -28,7 +36,7 @@ use std::fmt;
 /// The largest width or height a WebP image can have.
 pub const MAX_DIMENSION: u32 = 1 << 14;
 
-/// How the input bytes are laid out. Rows follow each other without padding.
+/// How the bytes of the pixels are laid out. Rows follow each other without padding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorType {
     /// Three bytes per pixel: red, green, blue.
@@ -120,17 +128,94 @@ pub fn encode(
         .map(|p| u32::from_be_bytes([p.get(3).copied().unwrap_or(255), p[0], p[1], p[2]]))
         .collect();
     let payload = encoder::encode_vp8l(argb, width as usize, height as usize, effort);
-    Ok(wrap_in_riff(&payload))
+    Ok(container::wrap_in_riff(&payload))
 }
 
-fn wrap_in_riff(payload: &[u8]) -> Vec<u8> {
-    let padding = payload.len() % 2;
-    let mut file = Vec::with_capacity(20 + payload.len() + padding);
-    file.extend_from_slice(b"RIFF");
-    file.extend_from_slice(&((12 + payload.len() + padding) as u32).to_le_bytes());
-    file.extend_from_slice(b"WEBPVP8L");
-    file.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    file.extend_from_slice(payload);
-    file.resize(file.len() + padding, 0);
-    file
+/// What the header of a WebP file says about its image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Info {
+    /// The width in pixels.
+    pub width: u32,
+    /// The height in pixels.
+    pub height: u32,
+    /// Whether the image is marked as having transparency.
+    pub has_alpha: bool,
+}
+
+/// A decoded image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+    /// The width in pixels.
+    pub width: u32,
+    /// The height in pixels.
+    pub height: u32,
+    /// `Rgba8` if the file is marked as having transparency, otherwise `Rgb8`.
+    pub color_type: ColorType,
+    /// The pixels, row by row, without padding.
+    pub pixels: Vec<u8>,
+}
+
+/// Why a file could not be decoded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DecodeError {
+    /// The data does not start like a WebP file.
+    NotWebP,
+    /// The data ends too early.
+    Truncated,
+    /// The file breaks a rule of the format.
+    Invalid(&'static str),
+    /// The file uses a part of WebP that this crate cannot read yet.
+    Unsupported(&'static str),
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DecodeError::NotWebP => write!(f, "not a WebP file"),
+            DecodeError::Truncated => write!(f, "the file ends too early"),
+            DecodeError::Invalid(reason) => write!(f, "damaged WebP file: {reason}"),
+            DecodeError::Unsupported(feature) => write!(f, "not supported yet: {feature}"),
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+/// Reads the size of an image without decoding it. The start of the file is enough.
+///
+/// A small file can hold an image of up to 16384x16384 pixels, which takes about 2 GB to
+/// decode. Check the size first if the file comes from someone you don't trust.
+pub fn read_info(file: &[u8]) -> Result<Info, DecodeError> {
+    container::read_info(file)
+}
+
+/// Decodes a lossless WebP file.
+///
+/// See [`read_info`] for a way to refuse images that are too large.
+pub fn decode(file: &[u8]) -> Result<Image, DecodeError> {
+    let (info, data) = container::unwrap_riff(file)?;
+    let argb = decoder::decode_vp8l(data)?;
+    let color_type = if info.has_alpha {
+        ColorType::Rgba8
+    } else {
+        ColorType::Rgb8
+    };
+    let mut pixels = vec![0; argb.len() * color_type.bytes_per_pixel()];
+    match color_type {
+        ColorType::Rgb8 => write_pixels(&argb, &mut pixels, |[_, r, g, b]| [r, g, b]),
+        ColorType::Rgba8 => write_pixels(&argb, &mut pixels, |[a, r, g, b]| [r, g, b, a]),
+    }
+    Ok(Image {
+        width: info.width,
+        height: info.height,
+        color_type,
+        pixels,
+    })
+}
+
+fn write_pixels<const N: usize>(argb: &[u32], out: &mut [u8], order: impl Fn([u8; 4]) -> [u8; N]) {
+    for (to, p) in out.chunks_exact_mut(N).zip(argb) {
+        to.copy_from_slice(&order(p.to_be_bytes()));
+    }
 }
