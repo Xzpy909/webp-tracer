@@ -1,4 +1,4 @@
-//! The inverse transforms.
+//! The transforms between pixels and coefficients.
 
 /// The coefficients or residuals of a 4x4 block, row by row.
 pub type Block = [i16; 16];
@@ -73,6 +73,93 @@ pub fn add_dc(coefficient: i16, pixels: &mut [u8], stride: usize) {
     for row in pixels.chunks_mut(stride).take(4) {
         for p in &mut row[..4] {
             *p = (i32::from(*p) + residual).clamp(0, 255) as u8;
+        }
+    }
+}
+
+/// Transforms the differences of a 4x4 block to coefficients.
+pub fn forward_dct(differences: &Block) -> Block {
+    // The square root of 2 times the cosine and the sine of 22.5 degrees, in 1/4096.
+    const COS: i32 = 5352;
+    const SIN: i32 = 2217;
+    let transform = |[a, b, c, d]: [i32; 4]| {
+        let (outer, inner) = (a + d, b + c);
+        let (outer_difference, inner_difference) = (a - d, b - c);
+        [
+            (outer + inner) << 12,
+            outer_difference * COS + inner_difference * SIN,
+            (outer - inner) << 12,
+            outer_difference * SIN - inner_difference * COS,
+        ]
+    };
+    let mut rows = [[0; 4]; 4];
+    for (row, input) in rows.iter_mut().zip(differences.chunks_exact(4)) {
+        let input = [input[0], input[1], input[2], input[3]].map(i32::from);
+        // Six fractional bits are enough to round only once in the end.
+        *row = transform(input).map(|x| (x + 32) >> 6);
+    }
+    let mut output = [0; 16];
+    for x in 0..4 {
+        let column = transform([rows[0][x], rows[1][x], rows[2][x], rows[3][x]]);
+        for (y, value) in column.into_iter().enumerate() {
+            // The transform doubles the coefficients.
+            output[4 * y + x] = ((value + (1 << 18)) >> 19) as i16;
+        }
+    }
+    output
+}
+
+/// Transforms the first coefficients of the 16 luma blocks once more.
+pub fn forward_wht(input: &Block) -> Block {
+    let transform =
+        |[a, b, c, d]: [i32; 4]| [a + b + c + d, a + b - c - d, a - b - c + d, a - b + c - d];
+    let mut rows = [[0; 4]; 4];
+    for (row, input) in rows.iter_mut().zip(input.chunks_exact(4)) {
+        *row = transform([input[0], input[1], input[2], input[3]].map(i32::from));
+    }
+    let mut output = [0; 16];
+    for x in 0..4 {
+        let column = transform([rows[0][x], rows[1][x], rows[2][x], rows[3][x]]);
+        for (y, value) in column.into_iter().enumerate() {
+            output[4 * y + x] = ((value + 1) >> 1) as i16;
+        }
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noise() -> impl Iterator<Item = i32> {
+        std::iter::successors(Some(1u32), |x| {
+            Some(x.wrapping_mul(1_664_525).wrapping_add(1_013))
+        })
+        .map(|x| (x >> 16) as i32)
+    }
+
+    #[test]
+    fn dct_can_be_undone() {
+        let mut noise = noise();
+        for _ in 0..1000 {
+            let differences: Block = std::array::from_fn(|_| (noise.next().unwrap() % 128) as i16);
+            let mut pixels = [100; 16];
+            add_inverse_dct(&forward_dct(&differences), &mut pixels, 4);
+            for (p, d) in pixels.iter().zip(differences) {
+                assert!((i32::from(*p) - 100 - i32::from(d)).abs() <= 1);
+            }
+        }
+    }
+
+    #[test]
+    fn wht_can_be_undone() {
+        let mut noise = noise();
+        for _ in 0..1000 {
+            let input: Block =
+                std::array::from_fn(|_| (noise.next().unwrap() % 4000 - 2000) as i16);
+            for (a, b) in inverse_wht(&forward_wht(&input)).iter().zip(input) {
+                assert!((a - b).abs() <= 1);
+            }
         }
     }
 }

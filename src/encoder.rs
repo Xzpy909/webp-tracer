@@ -170,10 +170,9 @@ impl Candidate {
     }
 }
 
-pub fn encode_vp8l(pixels: Vec<u32>, width: usize, height: usize, effort: Effort) -> Vec<u8> {
-    let settings = Settings::new(effort);
-    let header = || {
-        let has_alpha = pixels.iter().any(|&p| alpha(p) != 255);
+pub fn encode_vp8l(pixels: &[u32], width: usize, height: usize, effort: Effort) -> Vec<u8> {
+    let has_alpha = pixels.iter().any(|&p| alpha(p) != 255);
+    encode_after(pixels, width, height, effort, || {
         let mut out = BitWriter::default();
         out.write(0x2f, 8);
         out.write(width as u32 - 1, 14);
@@ -181,11 +180,33 @@ pub fn encode_vp8l(pixels: Vec<u32>, width: usize, height: usize, effort: Effort
         out.write(u32::from(has_alpha), 1);
         out.write(0, 3);
         out
-    };
+    })
+}
+
+/// Encodes the alpha channel of a lossy image, as a stream without a header.
+pub fn encode_alpha_stream(
+    alpha: impl Iterator<Item = u8>,
+    width: usize,
+    height: usize,
+    effort: Effort,
+) -> Vec<u8> {
+    let pixels: Vec<u32> = alpha.map(|a| OPAQUE_BLACK | u32::from(a) << 8).collect();
+    encode_after(&pixels, width, height, effort, BitWriter::default)
+}
+
+/// Encodes an image after what `header` gives.
+fn encode_after(
+    pixels: &[u32],
+    width: usize,
+    height: usize,
+    effort: Effort,
+    header: impl Fn() -> BitWriter,
+) -> Vec<u8> {
+    let settings = Settings::new(effort);
 
     // Estimates this far above the lowest one are never the smallest in practice.
     let margin = if settings.try_all { 1.25 } else { 1.0 };
-    let candidates: Vec<(f64, Candidate)> = candidates(&pixels, width, height, &settings)
+    let candidates: Vec<(f64, Candidate)> = candidates(pixels, width, height, &settings)
         .into_iter()
         .map(|c| (c.quick_cost(), c))
         .collect();

@@ -12,8 +12,9 @@ pub enum Mode {
 }
 
 /// How a 4x4 luma block is predicted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BlockMode {
+    #[default]
     Dc,
     TrueMotion,
     Vertical,
@@ -24,6 +25,26 @@ pub enum BlockMode {
     VerticalLeft,
     HorizontalDown,
     HorizontalUp,
+}
+
+impl Mode {
+    pub const ALL: [Mode; 4] = [Mode::Dc, Mode::TrueMotion, Mode::Vertical, Mode::Horizontal];
+}
+
+impl BlockMode {
+    /// All the modes, in the order of their numbers.
+    pub const ALL: [BlockMode; 10] = [
+        BlockMode::Dc,
+        BlockMode::TrueMotion,
+        BlockMode::Vertical,
+        BlockMode::Horizontal,
+        BlockMode::RightDown,
+        BlockMode::VerticalRight,
+        BlockMode::LeftDown,
+        BlockMode::VerticalLeft,
+        BlockMode::HorizontalDown,
+        BlockMode::HorizontalUp,
+    ];
 }
 
 impl From<Mode> for BlockMode {

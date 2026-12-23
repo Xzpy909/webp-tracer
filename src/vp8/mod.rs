@@ -1,10 +1,16 @@
-//! Decoding VP8 key frames, which hold the pixels of lossy images.
+//! VP8 key frames, which hold the pixels of lossy images. The decoder is here.
 
 mod bool_reader;
+mod bool_writer;
+mod costs;
 mod dct;
+mod encoder;
 mod loop_filter;
 mod predict;
+mod quantize;
 mod tables;
+
+pub use encoder::encode_frame;
 
 use crate::DecodeError;
 use bool_reader::BoolReader;
@@ -13,7 +19,7 @@ use loop_filter::{filter_normally, filter_simply, Strength};
 use predict::{predict, predict_block, BlockMode, Mode, Workspace, ORIGIN, STRIDE};
 use tables::{
     CoefficientProbabilities, AC_STEPS, BLOCK_MODES, COEFFICIENT_UPDATES, DC_STEPS,
-    DEFAULT_COEFFICIENTS,
+    DEFAULT_COEFFICIENTS, TOKENS,
 };
 
 /// The size of the header, in bytes.
@@ -165,13 +171,11 @@ struct Steps {
     chroma: [i32; 2],
 }
 
-/// Reads the step sizes of every segment.
-fn read_steps(bits: &mut BoolReader, segments: &Segments) -> [Steps; 4] {
-    let base = bits.read_number(7) as i32;
-    let [luma_dc, second_dc, second_ac, chroma_dc, chroma_ac] =
-        [(); 5].map(|_| bits.read_optional_signed(4).unwrap_or(0));
-    segments.quantizers.map(|for_segment| {
-        let index = segments.apply(base, for_segment);
+impl Steps {
+    /// Looks up the steps for a quantizer index. The adjustments are for the first coefficients
+    /// of luma, then for both kinds of the second luma level and of chroma.
+    fn new(index: i32, adjustments: [i32; 5]) -> Self {
+        let [luma_dc, second_dc, second_ac, chroma_dc, chroma_ac] = adjustments;
         let dc = |delta: i32, max| i32::from(DC_STEPS[(index + delta).clamp(0, max) as usize]);
         let ac = |delta: i32| i32::from(AC_STEPS[(index + delta).clamp(0, 127) as usize]);
         Steps {
@@ -179,7 +183,16 @@ fn read_steps(bits: &mut BoolReader, segments: &Segments) -> [Steps; 4] {
             luma_dc: [2 * dc(second_dc, 127), (ac(second_ac) * 155 / 100).max(8)],
             chroma: [dc(chroma_dc, 117), ac(chroma_ac)],
         }
-    })
+    }
+}
+
+/// Reads the step sizes of every segment.
+fn read_steps(bits: &mut BoolReader, segments: &Segments) -> [Steps; 4] {
+    let base = bits.read_number(7) as i32;
+    let adjustments = [(); 5].map(|_| bits.read_optional_signed(4).unwrap_or(0));
+    segments
+        .quantizers
+        .map(|for_segment| Steps::new(segments.apply(base, for_segment), adjustments))
 }
 
 /// How the luma of a macroblock is predicted.
@@ -310,17 +323,17 @@ fn read_large_value(bits: &mut BoolReader, p: &[u8; 11]) -> i32 {
     }
     let high = bits.read(p[8]);
     let low = bits.read(p[9 + usize::from(high)]);
-    let (first, extra_bits): (i32, &[u8]) = match (high, low) {
-        (false, false) => (11, &[173, 148, 140]),
-        (false, true) => (19, &[176, 155, 140, 135]),
-        (true, false) => (35, &[180, 157, 141, 134, 130]),
-        (true, true) => (67, &[254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129]),
-    };
+    let (first, extra_bits) = TOKENS[7 + 2 * usize::from(high) + usize::from(low)];
     let extra = extra_bits
         .iter()
         .fold(0, |value, &p| value << 1 | i32::from(bits.read(p)));
     first + extra
 }
+
+/// The order of the coefficients in the file.
+const ZIGZAG: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+/// Which probabilities the coefficient at each place in that order uses.
+const BANDS: [usize; 16] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7];
 
 /// Reads the coefficients of a block from number `first` on.
 ///
@@ -333,8 +346,6 @@ fn read_coefficients(
     first: usize,
     block: &mut Block,
 ) -> usize {
-    const ZIGZAG: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
-    const BANDS: [usize; 16] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7];
     let mut context = neighbours_with_coefficients;
     let mut at = first;
     while at < 16 {
@@ -472,12 +483,36 @@ fn load_edges(work: &mut Workspace, plane: &Plane, x: usize, y: usize, size: usi
     }
 }
 
+/// Copies the four pixels to the right of those above a macroblock into the workspace.
+///
+/// The 4x4 blocks on the right have nothing decoded next to them, except for the first, so they
+/// all use these pixels.
+fn load_top_right(work: &mut Workspace, luma: &Plane, x: usize, y: usize) {
+    if y > 0 {
+        let above = (y - 1) * luma.stride + x;
+        if x + 16 < luma.stride {
+            work[17..21].copy_from_slice(&luma.pixels[above + 16..above + 20]);
+        } else {
+            let last = luma.pixels[above + 15];
+            work[17..21].fill(last);
+        }
+    }
+    for row in [4, 8, 12] {
+        work.copy_within(17..21, row * STRIDE + 17);
+    }
+}
+
 fn store_block(work: &Workspace, plane: &mut Plane, x: usize, y: usize, size: usize) {
     let start = y * plane.stride + x;
     let rows = plane.pixels[start..].chunks_mut(plane.stride);
     for (to, from) in rows.zip(work.chunks_exact(STRIDE).skip(1)).take(size) {
         to[..size].copy_from_slice(&from[1..=size]);
     }
+}
+
+/// Where a 4x4 block starts in the workspace, when there are `wide` of them in a row.
+fn block_offset(block: usize, wide: usize) -> usize {
+    ORIGIN + (block / wide * STRIDE + block % wide) * 4
 }
 
 /// Decodes the pixels of a macroblock, before the loop filter.
@@ -490,7 +525,6 @@ fn reconstruct(
 ) {
     let mut work: Workspace = [0; 17 * STRIDE];
     let (has_top, has_left) = (mb_y > 0, mb_x > 0);
-    let offset = |block: usize, wide: usize| ORIGIN + (block / wide * STRIDE + block % wide) * 4;
 
     let (x, y) = (mb_x * 16, mb_y * 16);
     let luma = &mut planes[0];
@@ -500,26 +534,13 @@ fn reconstruct(
         LumaMode::Whole(mode) => {
             predict(&mut work, 16, *mode, has_top, has_left);
             for (i, residual) in luma_residuals.iter().enumerate() {
-                residual.add_to(&mut work[offset(i, 4)..], STRIDE);
+                residual.add_to(&mut work[block_offset(i, 4)..], STRIDE);
             }
         }
         LumaMode::Blocks(modes) => {
-            if has_top {
-                let above = (y - 1) * luma.stride + x;
-                if x + 16 < luma.stride {
-                    work[17..21].copy_from_slice(&luma.pixels[above + 16..above + 20]);
-                } else {
-                    let last = luma.pixels[above + 15];
-                    work[17..21].fill(last);
-                }
-            }
-            // The blocks on the right have nothing decoded next to them, except for the first.
-            // They all use the pixels above the next macroblock.
-            for row in [4, 8, 12] {
-                work.copy_within(17..21, row * STRIDE + 17);
-            }
+            load_top_right(&mut work, luma, x, y);
             for (i, &mode) in modes.iter().enumerate() {
-                let at = offset(i, 4);
+                let at = block_offset(i, 4);
                 predict_block(&mut work, at, mode);
                 if let Some(residual) = luma_residuals.get(i) {
                     residual.add_to(&mut work[at..], STRIDE);
@@ -536,7 +557,7 @@ fn reconstruct(
         if let Some(residuals) = residuals {
             let blocks = &residuals[16 + 4 * channel..][..4];
             for (i, residual) in blocks.iter().enumerate() {
-                residual.add_to(&mut work[offset(i, 2)..], STRIDE);
+                residual.add_to(&mut work[block_offset(i, 2)..], STRIDE);
             }
         }
         store_block(&work, plane, x, y, 8);
@@ -656,17 +677,26 @@ pub fn decode_frame(data: &[u8]) -> Result<[Plane; 3], DecodeError> {
 
     // Predictions use the pixels from before the filter, so it has to wait until here.
     if filter.level > 0 {
-        for (i, &strength) in strengths.iter().enumerate() {
-            let (mb_x, mb_y) = (i % mbs_wide, i / mbs_wide);
-            if strength.level == 0 {
-                continue;
-            }
-            if filter.is_simple {
-                filter_simply(&mut planes[0], mb_x, mb_y, strength);
-            } else {
-                filter_normally(&mut planes, mb_x, mb_y, strength);
-            }
-        }
+        apply_filter(&mut planes, mbs_wide, filter.is_simple, strengths);
     }
     Ok(planes)
+}
+
+fn apply_filter(
+    planes: &mut [Plane; 3],
+    mbs_wide: usize,
+    is_simple: bool,
+    strengths: impl IntoIterator<Item = Strength>,
+) {
+    for (i, strength) in strengths.into_iter().enumerate() {
+        let (mb_x, mb_y) = (i % mbs_wide, i / mbs_wide);
+        if strength.level == 0 {
+            continue;
+        }
+        if is_simple {
+            filter_simply(&mut planes[0], mb_x, mb_y, strength);
+        } else {
+            filter_normally(planes, mb_x, mb_y, strength);
+        }
+    }
 }

@@ -1,4 +1,5 @@
-//! A WebP decoder and lossless encoder in pure Rust, with no dependencies and no unsafe code.
+//! A WebP encoder and decoder in pure Rust, lossy and lossless, with no dependencies and no
+//! unsafe code.
 //!
 //! ```
 //! use webp_tracer::{decode, encode, ColorType, Effort};
@@ -13,7 +14,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! The encoder keeps every pixel exactly, including the color of fully transparent ones.
+//! [`encode`] keeps every pixel exactly, including the color of fully transparent ones.
 
 mod alpha;
 mod bit_reader;
@@ -37,7 +38,7 @@ mod yuv;
 use container::{Contents, ImageData};
 use std::fmt;
 
-/// The largest width or height a WebP image can have.
+/// The largest width or height a WebP image can have. For lossy images it is one less.
 pub const MAX_DIMENSION: u32 = 1 << 14;
 
 /// How the bytes of the pixels are laid out. Rows follow each other without padding.
@@ -75,12 +76,14 @@ pub enum Effort {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EncodeError {
-    /// The width or height is zero or above [`MAX_DIMENSION`].
+    /// The width or height is zero or too large.
     InvalidDimensions {
         /// The width that was given.
         width: u32,
         /// The height that was given.
         height: u32,
+        /// The largest width or height that is possible.
+        max: u32,
     },
     /// The pixel buffer does not have the length that the dimensions call for.
     WrongBufferLength {
@@ -89,23 +92,59 @@ pub enum EncodeError {
         /// The length that was given, in bytes.
         actual: usize,
     },
+    /// The quality is not a number from 0 to 100.
+    InvalidQuality,
+    /// The image has too many blocks for the lossy format. This takes more than 100 megapixels.
+    TooLarge,
 }
 
 impl fmt::Display for EncodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            EncodeError::InvalidDimensions { width, height } => write!(
+            EncodeError::InvalidDimensions { width, height, max } => write!(
                 f,
-                "invalid image size {width}x{height}: each side must be from 1 to {MAX_DIMENSION}"
+                "invalid image size {width}x{height}: each side must be from 1 to {max}"
             ),
             EncodeError::WrongBufferLength { expected, actual } => {
                 write!(f, "expected {expected} bytes of pixels, got {actual}")
             }
+            EncodeError::InvalidQuality => write!(f, "the quality must be from 0 to 100"),
+            EncodeError::TooLarge => write!(f, "the image has too many blocks for lossy WebP"),
         }
     }
 }
 
 impl std::error::Error for EncodeError {}
+
+/// Encodes an image as a complete lossy WebP file.
+///
+/// The quality goes from 0, for the smallest file, to 100. The alpha channel is kept exactly,
+/// but the colors of fully transparent pixels are not.
+pub fn encode_lossy(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    color_type: ColorType,
+    quality: f32,
+    effort: Effort,
+) -> Result<Vec<u8>, EncodeError> {
+    check_input(pixels, width, height, color_type, MAX_DIMENSION - 1)?;
+    if !(0.0..=100.0).contains(&quality) {
+        return Err(EncodeError::InvalidQuality);
+    }
+    let (w, h) = (width as usize, height as usize);
+    let planes = yuv::from_rgb(pixels, w, h, color_type.bytes_per_pixel());
+    let frame =
+        vp8::encode_frame(&planes, width, height, quality, effort).ok_or(EncodeError::TooLarge)?;
+    let has_alpha = color_type == ColorType::Rgba8 && pixels.chunks_exact(4).any(|p| p[3] != 255);
+    let alpha = has_alpha.then(|| alpha::encode_alpha(pixels, w, h, effort));
+    Ok(container::write_lossy(
+        &frame,
+        alpha.as_deref(),
+        width,
+        height,
+    ))
+}
 
 /// Encodes an image as a complete lossless WebP file.
 pub fn encode(
@@ -115,9 +154,25 @@ pub fn encode(
     color_type: ColorType,
     effort: Effort,
 ) -> Result<Vec<u8>, EncodeError> {
-    let valid = 1..=MAX_DIMENSION;
+    check_input(pixels, width, height, color_type, MAX_DIMENSION)?;
+    let argb: Vec<u32> = pixels
+        .chunks_exact(color_type.bytes_per_pixel())
+        .map(|p| u32::from_be_bytes([p.get(3).copied().unwrap_or(255), p[0], p[1], p[2]]))
+        .collect();
+    let payload = encoder::encode_vp8l(&argb, width as usize, height as usize, effort);
+    Ok(container::write_lossless(&payload))
+}
+
+fn check_input(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    color_type: ColorType,
+    max: u32,
+) -> Result<(), EncodeError> {
+    let valid = 1..=max;
     if !valid.contains(&width) || !valid.contains(&height) {
-        return Err(EncodeError::InvalidDimensions { width, height });
+        return Err(EncodeError::InvalidDimensions { width, height, max });
     }
     let expected = (width as usize * height as usize).saturating_mul(color_type.bytes_per_pixel());
     if pixels.len() != expected {
@@ -126,13 +181,7 @@ pub fn encode(
             actual: pixels.len(),
         });
     }
-
-    let argb: Vec<u32> = pixels
-        .chunks_exact(color_type.bytes_per_pixel())
-        .map(|p| u32::from_be_bytes([p.get(3).copied().unwrap_or(255), p[0], p[1], p[2]]))
-        .collect();
-    let payload = encoder::encode_vp8l(argb, width as usize, height as usize, effort);
-    Ok(container::wrap_in_riff(&payload))
+    Ok(())
 }
 
 /// What the header of a WebP file says about its image.

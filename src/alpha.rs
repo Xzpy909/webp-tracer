@@ -1,7 +1,8 @@
 //! The transparency of lossy images, which is stored on its own.
 
 use crate::decoder::decode_alpha_stream;
-use crate::DecodeError;
+use crate::encoder::encode_alpha_stream;
+use crate::{DecodeError, Effort};
 
 /// Decodes the data of an `ALPH` chunk to one byte per pixel.
 pub fn decode_alpha(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>, DecodeError> {
@@ -16,6 +17,15 @@ pub fn decode_alpha(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>,
     };
     undo_filter(&mut values, width, header >> 2 & 3);
     Ok(values)
+}
+
+/// Encodes the alpha of RGBA pixels without loss, as the data of an `ALPH` chunk.
+pub fn encode_alpha(rgba: &[u8], width: usize, height: usize, effort: Effort) -> Vec<u8> {
+    // Lossless compression, which predicts well enough not to need a filter before it.
+    let mut data = vec![1];
+    let alpha = rgba.chunks_exact(4).map(|p| p[3]);
+    data.extend(encode_alpha_stream(alpha, width, height, effort));
+    data
 }
 
 /// Adds back what was predicted from the pixels to the left and above.

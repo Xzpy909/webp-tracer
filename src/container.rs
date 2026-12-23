@@ -8,16 +8,38 @@ const CHUNK_HEADER_LENGTH: usize = 8;
 const ANIMATION_FLAG: u8 = 0x02;
 const ALPHA_FLAG: u8 = 0x10;
 
-pub fn wrap_in_riff(payload: &[u8]) -> Vec<u8> {
-    let padding = payload.len() % 2;
-    let mut file = Vec::with_capacity(20 + payload.len() + padding);
+/// Puts chunks with the given names together to a file.
+fn write_file(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    let length: usize = chunks
+        .iter()
+        .map(|(_, data)| CHUNK_HEADER_LENGTH + data.len().next_multiple_of(2))
+        .sum();
+    let mut file = Vec::with_capacity(RIFF_HEADER_LENGTH + length);
     file.extend_from_slice(b"RIFF");
-    file.extend_from_slice(&((12 + payload.len() + padding) as u32).to_le_bytes());
-    file.extend_from_slice(b"WEBPVP8L");
-    file.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    file.extend_from_slice(payload);
-    file.resize(file.len() + padding, 0);
+    file.extend_from_slice(&(4 + length as u32).to_le_bytes());
+    file.extend_from_slice(b"WEBP");
+    for (name, data) in chunks {
+        file.extend_from_slice(*name);
+        file.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        file.extend_from_slice(data);
+        file.resize(file.len().next_multiple_of(2), 0);
+    }
     file
+}
+
+pub fn write_lossless(stream: &[u8]) -> Vec<u8> {
+    write_file(&[(b"VP8L", stream)])
+}
+
+/// Writes a lossy image, in the extended format if it has alpha.
+pub fn write_lossy(frame: &[u8], alpha: Option<&[u8]>, width: u32, height: u32) -> Vec<u8> {
+    let Some(alpha) = alpha else {
+        return write_file(&[(b"VP8 ", frame)]);
+    };
+    let [w0, w1, w2, _] = (width - 1).to_le_bytes();
+    let [h0, h1, h2, _] = (height - 1).to_le_bytes();
+    let canvas = [ALPHA_FLAG, 0, 0, 0, w0, w1, w2, h0, h1, h2];
+    write_file(&[(b"VP8X", &canvas), (b"ALPH", alpha), (b"VP8 ", frame)])
 }
 
 fn u32_at(data: &[u8], at: usize) -> Option<usize> {

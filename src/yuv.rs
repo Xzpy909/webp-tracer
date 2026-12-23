@@ -78,3 +78,92 @@ pub fn write_rgb(
         }
     }
 }
+
+/// Turns the pixels of an image into planes, repeating the last ones up to whole macroblocks.
+///
+/// The color of fully transparent pixels does not matter, so they get one that is easy to code.
+pub fn from_rgb(pixels: &[u8], width: usize, height: usize, bytes_per_pixel: usize) -> [Plane; 3] {
+    let mbs_wide = width.div_ceil(16);
+    let mbs_high = height.div_ceil(16);
+    let mut planes = [16, 8, 8].map(|size| Plane {
+        pixels: vec![0; mbs_wide * size * mbs_high * size],
+        stride: mbs_wide * size,
+    });
+    let pixel = |x: usize, y: usize| {
+        let at = (y.min(height - 1) * width + x.min(width - 1)) * bytes_per_pixel;
+        &pixels[at..at + bytes_per_pixel]
+    };
+    let alpha = |p: &[u8]| p.get(3).copied().unwrap_or(255);
+    // The weights are those of BT.601, for luma from 16 to 235 and chroma from 16 to 240.
+    let weigh = |rgb: [f32; 3], weights: [f32; 3], offset: f32| {
+        let sum: f32 = rgb.iter().zip(weights).map(|(c, w)| c * w).sum();
+        (sum + offset + 0.5) as u8
+    };
+
+    let stride = planes[0].stride;
+    for (y, row) in planes[0].pixels.chunks_exact_mut(stride).enumerate() {
+        for (x, out) in row.iter_mut().enumerate() {
+            let p = pixel(x, y);
+            let rgb = [p[0], p[1], p[2]].map(f32::from);
+            *out = weigh(rgb, [0.256_788, 0.504_129, 0.097_906], 16.0);
+        }
+    }
+    let stride = planes[1].stride;
+    let [_, u, v] = &mut planes;
+    let rows = u
+        .pixels
+        .chunks_exact_mut(stride)
+        .zip(v.pixels.chunks_exact_mut(stride));
+    for (y, (u, v)) in rows.enumerate() {
+        for (x, (u, v)) in u.iter_mut().zip(v).enumerate() {
+            let mut sum = [0u32; 3];
+            let mut total = 0;
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let p = pixel(2 * x + dx, 2 * y + dy);
+                // What shows less counts less.
+                let weight = u32::from(alpha(p));
+                total += weight;
+                for (sum, &c) in sum.iter_mut().zip(p) {
+                    *sum += weight * u32::from(c);
+                }
+            }
+            let rgb = sum.map(|c| c as f32 / total.max(1) as f32);
+            *u = weigh(rgb, [-0.148_223, -0.290_993, 0.439_216], 128.0);
+            *v = weigh(rgb, [0.439_216, -0.367_788, -0.071_427], 128.0);
+        }
+    }
+    if bytes_per_pixel == 4 {
+        for (channel, plane) in planes.iter_mut().enumerate() {
+            let scale = if channel == 0 { 1 } else { 2 };
+            flatten_hidden(plane, 16 / scale, |x, y| {
+                (0..scale)
+                    .any(|dy| (0..scale).any(|dx| alpha(pixel(x * scale + dx, y * scale + dy)) > 0))
+            });
+        }
+    }
+    planes
+}
+
+/// Gives the hidden pixels of each block the average of the visible ones.
+fn flatten_hidden(plane: &mut Plane, size: usize, is_visible: impl Fn(usize, usize) -> bool) {
+    let stride = plane.stride;
+    let mut fill = 128u32;
+    for top in (0..plane.pixels.len() / stride).step_by(size) {
+        for left in (0..stride).step_by(size) {
+            let places = (top..top + size).flat_map(|y| (left..left + size).map(move |x| (x, y)));
+            let (mut sum, mut count) = (0, 0);
+            for (x, y) in places.clone().filter(|&(x, y)| is_visible(x, y)) {
+                sum += u32::from(plane.pixels[y * stride + x]);
+                count += 1;
+            }
+            if count as usize == size * size {
+                continue;
+            }
+            // A block without any visible pixels continues the one before.
+            fill = (sum + count / 2).checked_div(count).unwrap_or(fill);
+            for (x, y) in places.filter(|&(x, y)| !is_visible(x, y)) {
+                plane.pixels[y * stride + x] = fill as u8;
+            }
+        }
+    }
+}
