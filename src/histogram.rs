@@ -91,7 +91,7 @@ impl Layout {
     pub fn cost(self, counts: &[u32]) -> f64 {
         self.alphabets()
             .into_iter()
-            .map(|range| entropy_bits(&counts[range.clone()]) + header_bits(&counts[range]))
+            .map(|range| code_bits(&counts[range.clone()]) + header_bits(&counts[range]))
             .sum()
     }
 
@@ -99,18 +99,69 @@ impl Layout {
     pub fn symbol_costs(self, counts: &[u32]) -> Vec<f32> {
         let mut costs = Vec::with_capacity(counts.len());
         for range in self.alphabets() {
-            let counts = &counts[range];
-            let total: u32 = counts.iter().sum();
-            let used = counts.iter().filter(|&&c| c > 0).count();
-            // An unused symbol is priced as if it were seen less than once.
-            let bits = (total.max(1) as f32).log2();
-            costs.extend(counts.iter().map(|&c| match c {
-                0 => bits + 2.0,
-                _ if used == 1 => 0.0,
-                _ => bits - (c as f32).log2(),
-            }));
+            push_costs(counts[range].iter().map(|&c| c as f32), &mut costs);
         }
         costs
+    }
+
+    /// Like `symbol_costs`, but expects some of the symbols that the whole image has.
+    pub fn smoothed_costs(self, counts: &[u32], global: &[u32]) -> Vec<f32> {
+        /// How many symbols of the whole image to add to those of the group.
+        const PRIOR: f32 = 32.0;
+        let mut costs = Vec::with_capacity(counts.len());
+        for range in self.alphabets() {
+            let (counts, global) = (&counts[range.clone()], &global[range]);
+            let start = costs.len();
+            let share = PRIOR / global.iter().sum::<u32>().max(1) as f32;
+            let pairs = counts.iter().zip(global);
+            push_costs(
+                pairs.map(|(&c, &g)| c as f32 + share * g as f32),
+                &mut costs,
+            );
+            let total: u32 = counts.iter().sum();
+            if total > 0 && counts.contains(&total) {
+                // The only symbol is free, but any other one makes all of them take bits.
+                let new = costs.split_at_mut(start).1.iter_mut();
+                for (cost, &count) in new.zip(counts) {
+                    *cost = if count > 0 {
+                        0.0
+                    } else {
+                        cost.max(0.3 * total as f32)
+                    };
+                }
+            }
+        }
+        costs
+    }
+}
+
+/// Appends the bits that each symbol of an alphabet takes in a prefix code for these weights.
+fn push_costs(weights: impl Iterator<Item = f32> + Clone, costs: &mut Vec<f32>) {
+    let start = costs.len();
+    let mut total: f32 = weights.clone().sum();
+    // Symbols that are more common than all the ones after them together. Each still takes a bit.
+    let mut common: [Option<usize>; 3] = [None; 3];
+    for i in 0..common.len() {
+        let rest = weights.clone().enumerate();
+        let rest = rest.filter(|&(at, _)| !common.contains(&Some(at)));
+        let Some((at, largest)) = rest.max_by(|a, b| a.1.total_cmp(&b.1)) else {
+            break;
+        };
+        if 2.0 * largest <= total || total - largest < 0.5 {
+            break;
+        }
+        common[i] = Some(at);
+        total -= largest;
+    }
+    let common = common.iter().flatten();
+    let bits = common.clone().count() as f32 + total.max(1.0).log2();
+    costs.extend(weights.map(|w| match w {
+        // An unused symbol is priced as if it were seen less than once.
+        0.0 => bits + 2.0,
+        _ => bits - w.log2(),
+    }));
+    for (i, at) in common.enumerate() {
+        costs[start + at] = i as f32 + 1.0;
     }
 }
 
@@ -132,6 +183,39 @@ pub fn entropy_bits(counts: &[u32]) -> f64 {
         sum += n_log_n(count);
     }
     n_log_n(total) - sum
+}
+
+/// The bits that a prefix code takes for the counts.
+///
+/// This is more than the entropy when a symbol is more common than all the others together.
+/// It still takes a bit, and so does telling that a symbol is one of the others.
+fn code_bits(counts: &[u32]) -> f64 {
+    let mut total = 0;
+    let mut sum = 0.0;
+    let mut largest = [0u32; 3];
+    for &count in counts.iter().filter(|&&c| c > 0) {
+        total += count;
+        sum += n_log_n(count);
+        if count > largest[2] {
+            largest[2] = count;
+            if count > largest[1] {
+                largest.swap(1, 2);
+            }
+            if count > largest[0] {
+                largest.swap(0, 1);
+            }
+        }
+    }
+    let mut bits = 0.0;
+    for count in largest {
+        if 2 * count <= total || count == total {
+            break;
+        }
+        bits += f64::from(total);
+        total -= count;
+        sum -= n_log_n(count);
+    }
+    bits + n_log_n(total) - sum
 }
 
 /// A rough size for the description of a prefix code.

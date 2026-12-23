@@ -20,6 +20,11 @@ impl BitWriter {
         }
     }
 
+    /// How many bits have been written.
+    pub fn len(&self) -> usize {
+        self.bytes.len() * 8 + self.pending_bits as usize
+    }
+
     pub fn finish(mut self) -> Vec<u8> {
         let used = self.pending_bits.div_ceil(8) as usize;
         self.bytes
