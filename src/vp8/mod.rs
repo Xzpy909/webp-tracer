@@ -6,6 +6,7 @@ mod costs;
 mod dct;
 mod encoder;
 mod loop_filter;
+mod perception;
 mod predict;
 mod quantize;
 mod tables;

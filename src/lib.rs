@@ -132,6 +132,9 @@ impl std::error::Error for EncodeError {}
 ///
 /// The quality goes from 0, for the smallest file, to 100. The alpha channel is kept exactly,
 /// but the colors of fully transparent pixels are not.
+///
+/// For large images, this needs about 10 bytes of memory per pixel, or 15 if some are transparent,
+/// besides `pixels`.
 pub fn encode_lossy(
     pixels: &[u8],
     width: u32,

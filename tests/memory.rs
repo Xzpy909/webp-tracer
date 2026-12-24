@@ -2,7 +2,7 @@
 
 #![cfg(target_os = "linux")]
 
-use webp_tracer::{decode, encode, ColorType, Effort};
+use webp_tracer::{decode, encode, encode_lossy, ColorType, Effort};
 
 /// The most memory that this process has had so far, in bytes.
 fn peak_memory() -> u64 {
@@ -13,7 +13,7 @@ fn peak_memory() -> u64 {
 }
 
 #[test]
-fn lossless_encoding_takes_little_memory() {
+fn encoding_takes_little_memory() {
     // Noise is the worst case, because every pixel is coded on its own.
     let (width, height) = (1500, 1400);
     let mut noise = 1u32;
@@ -25,8 +25,20 @@ fn lossless_encoding_takes_little_memory() {
         .collect();
 
     let before = peak_memory();
+    let per_pixel = || (peak_memory() - before) / u64::from(width * height);
+    // Lossy goes first because it takes less, and the peak never goes down.
+    encode_lossy(
+        &pixels,
+        width,
+        height,
+        ColorType::Rgb8,
+        90.0,
+        Effort::Default,
+    )
+    .unwrap();
+    assert!(per_pixel() < 13, "{} bytes per pixel", per_pixel());
+
     let file = encode(&pixels, width, height, ColorType::Rgb8, Effort::Default).unwrap();
-    let per_pixel = (peak_memory() - before) / u64::from(width * height);
-    assert!(per_pixel < 20, "{per_pixel} bytes per pixel");
+    assert!(per_pixel() < 20, "{} bytes per pixel", per_pixel());
     assert!(decode(&file).unwrap().pixels == pixels, "pixels changed");
 }
