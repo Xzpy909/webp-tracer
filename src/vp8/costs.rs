@@ -84,6 +84,38 @@ pub fn context_after(size: i32) -> usize {
     size.min(2) as usize
 }
 
+/// The types of blocks, in the order of the tables of probabilities.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BlockType {
+    /// Luma of which the first coefficients are in a block of their own.
+    LumaWithoutDc,
+    LumaDc,
+    Chroma,
+    Luma,
+}
+
+/// What the probabilities for a block depend on.
+#[derive(Clone, Copy)]
+pub struct BlockContext {
+    pub block_type: BlockType,
+    /// How many of the blocks above and to the left have coefficients.
+    pub filled_neighbours: u8,
+}
+
+impl BlockContext {
+    pub fn new(block_type: BlockType, top: bool, left: bool) -> Self {
+        BlockContext {
+            block_type,
+            filled_neighbours: u8::from(top) + u8::from(left),
+        }
+    }
+
+    /// The number of the first coefficient that is stored.
+    pub fn first(self) -> usize {
+        usize::from(self.block_type == BlockType::LumaWithoutDc)
+    }
+}
+
 /// A bit of a coefficient.
 pub enum TokenBit {
     /// Its probability is in the table for the block type, at this band, context and node.
@@ -97,15 +129,16 @@ pub enum TokenBit {
     },
 }
 
-/// Goes through the bits that code the levels of a block from number `first` on.
+/// Goes through the bits that code the levels of a block.
 ///
 /// The levels are in the order of the file.
-pub fn visit_bits(levels: &Block, first: usize, context: usize, mut f: impl FnMut(TokenBit)) {
+pub fn visit_bits(levels: &Block, block: BlockContext, mut f: impl FnMut(TokenBit)) {
+    let first = block.first();
     let end = levels
         .iter()
         .rposition(|&l| l != 0)
         .map_or(first, |i| i + 1);
-    let mut context = context;
+    let mut context = usize::from(block.filled_neighbours);
     let mut after_zero = false;
     for at in first..16 {
         let mut modelled = |node, bit| {
@@ -230,44 +263,45 @@ impl Costs {
 
     /// The cost of ending a block before number `at`, when the coefficient before was not zero.
     #[inline]
-    pub fn end(&self, block_type: usize, at: usize, context: usize) -> f32 {
+    pub fn end(&self, block_type: BlockType, at: usize, context: usize) -> f32 {
         if at == 16 {
             return 0.0;
         }
-        self.coefficients[block_type][at][context].end
+        self.coefficients[block_type as usize][at][context].end
     }
 
     /// The cost of a coefficient of this size at number `at`.
     #[inline]
     pub fn level(
         &self,
-        block_type: usize,
+        block_type: BlockType,
         at: usize,
         context: usize,
         after_zero: bool,
         size: i32,
     ) -> f32 {
-        let costs = &self.coefficients[block_type][at][context];
+        let costs = &self.coefficients[block_type as usize][at][context];
         let go_on = if after_zero { 0.0 } else { costs.no_end };
         go_on + costs.tokens[token_for(size)] + self.extra[size as usize]
     }
 
     /// The cost of a whole block.
-    pub fn block(&self, levels: &Block, block_type: usize, first: usize, context: usize) -> f32 {
+    pub fn block(&self, levels: &Block, block: BlockContext) -> f32 {
+        let first = block.first();
         let end = levels
             .iter()
             .rposition(|&l| l != 0)
             .map_or(first, |i| i + 1);
-        let mut context = context;
+        let mut context = usize::from(block.filled_neighbours);
         let mut after_zero = false;
         let mut cost = 0.0;
         for (at, &level) in levels.iter().enumerate().take(end).skip(first) {
             let size = i32::from(level).abs();
-            cost += self.level(block_type, at, context, after_zero, size);
+            cost += self.level(block.block_type, at, context, after_zero, size);
             context = context_after(size);
             after_zero = size == 0;
         }
-        cost + self.end(block_type, end, context)
+        cost + self.end(block.block_type, end, context)
     }
 }
 

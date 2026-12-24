@@ -68,6 +68,15 @@ impl BoolWriter {
         }
     }
 
+    /// Writes a number other than zero with its sign, or only a flag for zero.
+    pub fn write_optional_signed(&mut self, value: i32, bits: u32) {
+        self.write_flag(value != 0);
+        if value != 0 {
+            self.write_number(value.unsigned_abs(), bits);
+            self.write_flag(value < 0);
+        }
+    }
+
     pub fn finish(mut self) -> Vec<u8> {
         let padding = self.waiting.wrapping_neg() % 8;
         self.low <<= padding;
