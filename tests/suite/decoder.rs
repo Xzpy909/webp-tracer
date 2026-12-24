@@ -255,6 +255,23 @@ fn random_streams_do_not_panic() {
     }
 }
 
+#[test]
+fn random_lossy_frames_do_not_panic() {
+    let mut random = Random(0x0f1e_2d3c_4b5a_6978);
+    for _ in 0..20_000 {
+        // Noise often asks for far larger coefficients than an encoder would.
+        let first_partition = 40 + random.below(60);
+        let mut frame = (first_partition << 5 | 1 << 4).to_le_bytes()[..3].to_vec();
+        frame.extend_from_slice(&[0x9d, 0x01, 0x2a]);
+        for side in [random.below(40), random.below(40)] {
+            frame.extend_from_slice(&(side as u16 + 1).to_le_bytes());
+        }
+        let length = first_partition + 100 + random.below(400);
+        frame.extend((0..length).map(|_| random.next() as u8));
+        let _ = decode(&riff(&[(b"VP8 ", &frame)]));
+    }
+}
+
 pub fn riff(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
     let mut body = b"WEBP".to_vec();
     for (name, data) in chunks {
