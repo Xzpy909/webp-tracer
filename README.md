@@ -71,7 +71,7 @@ Results differ between images. The scanned text is 4% larger with `Best` than wi
 and the largest photo is 3% smaller.
 
 With `Fast` and `Default`, `encode` needs less than 20 bytes of memory per pixel for images of half
-a megapixel or more, and about 13 for large ones. The pixels that you pass in come on top.
+a megapixel or more, and about 13 for most large ones. The pixels that you pass in come on top.
 
 Decoding the same 13 images, summed over the files from `cwebp -m 4`, `cwebp -m 6` and
 webp-tracer `Default`, took 0.36 s. `dwebp` 1.3.2 took 0.29 s for its decoding step.
