@@ -33,15 +33,18 @@ pub fn inverse_wht(input: &Block) -> Block {
 }
 
 /// Multiplies by the square root of 2 times the cosine of an eighth of a turn's half.
+///
+/// Damaged files can have coefficients that are too large for this and for [`times_sin`]. Their
+/// pixels are meaningless anyway, so the products just wrap around.
 #[inline]
 fn times_cos(x: i32) -> i32 {
-    ((x * 20091) >> 16) + x
+    (x.wrapping_mul(20091) >> 16) + x
 }
 
 /// Multiplies by the square root of 2 times the sine of the same angle.
 #[inline]
 fn times_sin(x: i32) -> i32 {
-    (x * 35468) >> 16
+    x.wrapping_mul(35468) >> 16
 }
 
 #[inline]
@@ -148,6 +151,21 @@ mod tests {
             for (p, d) in pixels.iter().zip(differences) {
                 assert!((i32::from(*p) - 100 - i32::from(d)).abs() <= 1);
             }
+        }
+    }
+
+    #[test]
+    fn huge_coefficients_do_not_overflow() {
+        for signs in 0..1 << 16 {
+            let coefficients: Block = std::array::from_fn(|i| {
+                if signs >> i & 1 == 0 {
+                    i16::MIN
+                } else {
+                    i16::MAX
+                }
+            });
+            add_inverse_dct(&coefficients, &mut [100; 16], 4);
+            inverse_wht(&coefficients);
         }
     }
 
