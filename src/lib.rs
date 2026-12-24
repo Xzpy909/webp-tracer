@@ -172,6 +172,9 @@ fn compress_lossy(
 }
 
 /// Encodes an image as a complete lossless WebP file.
+///
+/// Below [`Effort::Best`], this needs less than 20 bytes of memory per pixel for images of half a
+/// megapixel or more, besides `pixels`.
 pub fn encode(
     pixels: &[u8],
     width: u32,
@@ -194,11 +197,10 @@ fn compress(
     color_type: ColorType,
     effort: Effort,
 ) -> Vec<u8> {
-    let argb: Vec<u32> = pixels
+    let argb = pixels
         .chunks_exact(color_type.bytes_per_pixel())
-        .map(|p| u32::from_be_bytes([p.get(3).copied().unwrap_or(255), p[0], p[1], p[2]]))
-        .collect();
-    encoder::encode_vp8l(&argb, width as usize, height as usize, effort)
+        .map(|p| u32::from_be_bytes([p.get(3).copied().unwrap_or(255), p[0], p[1], p[2]]));
+    encoder::encode_vp8l(argb, width as usize, height as usize, effort)
 }
 
 fn check_input(

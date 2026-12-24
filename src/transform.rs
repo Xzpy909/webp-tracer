@@ -18,6 +18,7 @@ pub fn subtract_green(pixels: &mut [u32]) {
 }
 
 /// One number per square tile, stored as a small image.
+#[derive(Clone)]
 pub struct TileMap {
     pub tile_bits: u32,
     pub width: usize,
@@ -130,37 +131,40 @@ fn residuals(
     }
 }
 
-/// Picks a predictor for each tile, and returns the residuals and the chosen modes.
+/// Picks a predictor for each tile, and replaces the pixels with what is left to code.
 pub fn predict_spatially(
-    pixels: &[u32],
+    pixels: &mut [u32],
     width: usize,
-    height: usize,
     tile_bits: u32,
     modes: &[u32],
-) -> (Vec<u32>, TileMap) {
+) -> TileMap {
     debug_assert!(modes.iter().all(|&m| m < PREDICTORS));
     let tile = 1usize << tile_bits;
     let tiles_wide = width.div_ceil(tile);
-    let mut output = vec![0; pixels.len()];
     let mut values: Vec<u32> = Vec::new();
     let mut so_far: Box<Channels> = Box::new([[0; 256]; 4]);
     let mut tile_cost = TileCost::new();
     // A small preference for the mode of a neighbouring tile keeps the map cheap.
     const SAME_MODE_BONUS: f64 = 6.0;
 
-    for top in (0..height).step_by(tile) {
-        let rows = top..(top + tile).min(height);
+    // The original pixels of a row of tiles, after the last row of the tiles above them.
+    let mut original: Vec<u32> = Vec::new();
+    for (row, changed) in pixels.chunks_mut(width * tile).enumerate() {
+        original.drain(..original.len().saturating_sub(width));
+        let rows_above = original.len() / width;
+        original.extend_from_slice(changed);
+        let rows = rows_above..original.len() / width;
         for left in (0..width).step_by(tile) {
             let columns = left..(left + tile).min(width);
             let index = values.len();
             let neighbours = [
                 (left > 0).then(|| values[index - 1]),
-                (top > 0).then(|| values[index - tiles_wide]),
+                (row > 0).then(|| values[index - tiles_wide]),
             ];
             let mut best = (f64::INFINITY, modes[0]);
             for &mode in modes {
                 for y in rows.clone() {
-                    residuals(pixels, width, y, columns.clone(), mode, |_, r| {
+                    residuals(&original, width, y, columns.clone(), mode, |_, r| {
                         tile_cost.add(r)
                     });
                 }
@@ -173,8 +177,8 @@ pub fn predict_spatially(
                 }
             }
             for y in rows.clone() {
-                residuals(pixels, width, y, columns.clone(), best.1, |at, r| {
-                    output[at] = r;
+                residuals(&original, width, y, columns.clone(), best.1, |at, r| {
+                    changed[at - rows_above * width] = r;
                     for (channel, value) in r.to_le_bytes().into_iter().enumerate() {
                         so_far[channel][usize::from(value)] += 1;
                     }
@@ -183,12 +187,11 @@ pub fn predict_spatially(
             values.push(best.1 << 8 | OPAQUE_BLACK);
         }
     }
-    let map = TileMap {
+    TileMap {
         tile_bits,
         width: tiles_wide,
         values,
-    };
-    (output, map)
+    }
 }
 
 /// The part of a channel that is explained by another one, for a signed multiplier.

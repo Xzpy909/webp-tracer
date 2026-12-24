@@ -35,62 +35,80 @@ impl Groups {
     }
 }
 
-/// The non-zero counts of one tile.
+/// How often each symbol of a tile is used.
 struct Tile {
-    symbols: Vec<(u32, u32)>,
+    /// The symbol in the high bits and its count in the low ones, for every symbol that is used.
+    symbols: Box<[u32]>,
 }
 
+/// Enough for a tile of 512x512 pixels, the largest that the format has.
+const COUNT_BITS: u32 = 20;
+
 impl Tile {
+    /// Makes a tile from a list of all its symbols, which is empty afterwards.
+    fn new(list: &mut Vec<u16>) -> Self {
+        list.sort_unstable();
+        let runs = list.chunk_by(|a, b| a == b);
+        let symbols = runs.map(|run| u32::from(run[0]) << COUNT_BITS | run.len() as u32);
+        let symbols = symbols.collect();
+        list.clear();
+        Tile { symbols }
+    }
+
+    /// The symbols and their counts.
+    #[inline]
+    fn counts(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
+        let count = |s: u32| s & ((1 << COUNT_BITS) - 1);
+        self.symbols
+            .iter()
+            .map(move |&s| ((s >> COUNT_BITS) as usize, count(s)))
+    }
+
     fn add_to(&self, counts: &mut [u32]) {
-        for &(symbol, count) in &self.symbols {
-            counts[symbol as usize] += count;
+        for (symbol, count) in self.counts() {
+            counts[symbol] += count;
         }
     }
 
     fn cost(&self, costs: &[f32]) -> f32 {
-        self.symbols
-            .iter()
-            .map(|&(symbol, count)| costs[symbol as usize] * count as f32)
+        self.counts()
+            .map(|(symbol, count)| costs[symbol] * count as f32)
             .sum()
     }
 }
 
 fn collect_tiles(
-    tokens: &[Token],
+    tokens: impl Iterator<Item = Token>,
     layout: Layout,
     width: usize,
     tile_bits: u32,
     tile_count: usize,
 ) -> Vec<Tile> {
-    let tiles_wide = width.div_ceil(1 << tile_bits);
-    let mut symbols: Vec<Vec<u32>> = vec![Vec::new(); tile_count];
+    let mut tiles = Vec::with_capacity(tile_count);
+    // All the symbols of one row of tiles.
+    let mut row: Vec<Vec<u16>> = vec![Vec::new(); width.div_ceil(1 << tile_bits)];
     let (mut x, mut y) = (0, 0);
-    for &token in tokens {
-        let tile = &mut symbols[(y >> tile_bits) * tiles_wide + (x >> tile_bits)];
-        layout.for_each_symbol(token, |s| tile.push(s as u32));
+    for token in tokens {
+        while tiles.len() < (y >> tile_bits) * row.len() {
+            tiles.extend(row.iter_mut().map(Tile::new));
+        }
+        let tile = &mut row[x >> tile_bits];
+        layout.for_each_symbol(token, |s| tile.push(s as u16));
         x += token.pixels();
         if x >= width {
             y += x / width;
             x %= width;
         }
     }
-    symbols
-        .into_iter()
-        .map(|mut list| {
-            list.sort_unstable();
-            Tile {
-                symbols: list
-                    .chunk_by(|a, b| a == b)
-                    .map(|run| (run[0], run.len() as u32))
-                    .collect(),
-            }
-        })
-        .collect()
+    while tiles.len() < tile_count {
+        tiles.extend(row.iter_mut().map(Tile::new));
+    }
+    tiles
 }
 
 /// Splits the image into tiles and finds at most `max_groups` groups for them.
 pub fn group_tiles(
-    tokens: &[Token],
+    tokens: impl Iterator<Item = Token>,
     layout: Layout,
     width: usize,
     height: usize,
@@ -102,20 +120,18 @@ pub fn group_tiles(
     let tiles = collect_tiles(tokens, layout, width, tile_bits, tile_count);
 
     // Start from tiles that take a similar number of bits per symbol.
-    let global = layout.count(tokens);
+    let mut global = vec![0; layout.len()];
+    tiles.iter().for_each(|tile| tile.add_to(&mut global));
     let global_costs = layout.symbol_costs(&global);
     let [.., alpha, _] = layout.alphabets();
     let mut order: Vec<(usize, f32, usize)> = tiles
         .iter()
         .enumerate()
         .map(|(i, tile)| {
-            let symbols: u32 = tile.symbols.iter().map(|s| s.1).sum();
+            let symbols: u32 = tile.counts().map(|s| s.1).sum();
             let bits = tile.cost(&global_costs) / symbols.max(1) as f32;
             // Tiles with a single value of alpha come first, because it takes no bits for them.
-            let alphas = tile
-                .symbols
-                .iter()
-                .filter(|s| alpha.contains(&(s.0 as usize)));
+            let alphas = tile.counts().filter(|s| alpha.contains(&s.0));
             (alphas.count().min(2), bits, i)
         })
         .collect();

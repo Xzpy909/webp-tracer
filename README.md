@@ -62,19 +62,23 @@ cargo run --release --example webp2ppm -- output.webp output.ppm
 
 Total for 13 images: photos, gray photos, a logo, a scanned text, a 1600x1200
 screenshot and a 1600x2300 gray page. Measured on one 4-core cloud machine against
-`cwebp` 1.3.2 with `-lossless -exact`. Both encoders used one thread.
+`cwebp` 1.3.2 with `-lossless -exact`. Both encoders used one thread. Memory is the most that
+each program took for the gray page.
 
-| Encoder | Size | Time |
-|---|---:|---:|
-| webp-tracer `Fast` | 4,361,314 | 3.4 s |
-| webp-tracer `Default` | 4,198,288 | 6.3 s |
-| webp-tracer `Best` | 4,090,928 | 40.1 s |
-| cwebp `-q 25 -m 1` | 4,485,464 | 1.2 s |
-| cwebp `-q 75 -m 4` | 4,214,286 | 2.6 s |
-| cwebp `-q 100 -m 6` | 4,120,244 | 69.2 s |
+| Encoder | Size | Time | Memory |
+|---|---:|---:|---:|
+| webp-tracer `Fast` | 4,361,314 | 2.6 s | 73 MB |
+| webp-tracer `Default` | 4,198,288 | 5.5 s | 73 MB |
+| webp-tracer `Best` | 4,090,928 | 29.9 s | 88 MB |
+| cwebp `-q 25 -m 1` | 4,485,464 | 1.3 s | 86 MB |
+| cwebp `-q 75 -m 4` | 4,214,286 | 2.7 s | 85 MB |
+| cwebp `-q 100 -m 6` | 4,120,244 | 61.4 s | 96 MB |
 
 Results differ between images. The scanned text is 4% larger with `Best` than with `cwebp -m 6`,
 and the largest photo is 3% smaller.
+
+With `Fast` and `Default`, `encode` needs less than 20 bytes of memory per pixel for images of half
+a megapixel or more, and about 13 for most large ones. The pixels that you pass in come on top.
 
 Decoding the same 13 images, summed over the files from `cwebp -m 4`, `cwebp -m 6` and
 webp-tracer `Default`, took 0.36 s. `dwebp` 1.3.2 took 0.29 s for its decoding step.
