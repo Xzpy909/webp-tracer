@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/webp-tracer-logo-dark.svg">
+    <img src="assets/webp-tracer-logo-light.svg" alt="webp-tracer" width="480">
+  </picture>
+</p>
+
 # webp-tracer
 
 A WebP encoder and decoder in pure Rust, lossy and lossless, with no dependencies and no `unsafe`
