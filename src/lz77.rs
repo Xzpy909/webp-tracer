@@ -4,8 +4,9 @@ use crate::color_cache::ColorCache;
 use crate::histogram::Layout;
 
 const MAX_LENGTH: usize = 4096;
+const DISTANCE_BITS: u32 = 20;
 /// Distances above this do not fit the largest distance code.
-const MAX_DISTANCE: usize = (1 << 20) - NEAR_OFFSETS.len();
+const MAX_DISTANCE: usize = (1 << DISTANCE_BITS) - NEAR_OFFSETS.len();
 const HASH_BITS: u32 = 16;
 
 /// The offsets, left and up, that have the 120 shortest distance codes.
@@ -58,12 +59,12 @@ pub fn prefix_encode(value: u32) -> (u32, u32, u32) {
 }
 
 /// Maps pixel distances to the codes stored in the file.
-struct DistanceCodes {
+pub struct DistanceCodes {
     near: Vec<u8>,
 }
 
 impl DistanceCodes {
-    fn new(width: usize) -> Self {
+    pub fn new(width: usize) -> Self {
         let mut near = vec![0; 7 * width + 9];
         // Reversed, so that the shortest code wins when offsets coincide in a narrow image.
         for (i, &(left, up)) in NEAR_OFFSETS.iter().enumerate().rev() {
@@ -84,10 +85,39 @@ impl DistanceCodes {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+/// A copy of `length` pixels from `distance` back, or no copy if both are zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Match {
     length: u32,
     distance: u32,
+}
+
+impl Match {
+    /// How many pixels it stands for as a step of a [`Parse`]. No match is a single pixel.
+    #[inline]
+    fn pixels(self) -> usize {
+        self.length.max(1) as usize
+    }
+
+    #[inline]
+    fn pack(self) -> PackedMatch {
+        PackedMatch(self.length.saturating_sub(1) << DISTANCE_BITS | self.distance)
+    }
+}
+
+/// A match in four bytes, for the lists that have one for every pixel of the image.
+#[derive(Clone, Copy, Default)]
+struct PackedMatch(u32);
+
+impl PackedMatch {
+    #[inline]
+    fn unpack(self) -> Match {
+        let distance = self.0 & ((1 << DISTANCE_BITS) - 1);
+        Match {
+            length: (self.0 >> DISTANCE_BITS) + u32::from(distance > 0),
+            distance,
+        }
+    }
 }
 
 /// How hard to look for matches.
@@ -97,15 +127,6 @@ pub struct SearchLimits {
     pub chain: usize,
     /// A match this long ends the search.
     pub good_length: usize,
-}
-
-/// The best matches found for each pixel of an image.
-pub struct Matches {
-    /// The longest match with a cheap distance: the pixel to the left or the one above.
-    near: Vec<Match>,
-    /// The best match at any distance.
-    any: Vec<Match>,
-    codes: DistanceCodes,
 }
 
 #[inline]
@@ -122,68 +143,104 @@ fn match_length(pixels: &[u32], from: usize, at: usize, known: usize) -> usize {
     known + same + rest.take_while(|(a, b)| a == b).count()
 }
 
-/// Matches carry over from one pixel to the next, one shorter, without comparing again.
+/// The length of a match one pixel further on, given its length here.
 #[inline]
-fn carried(previous: Option<&Match>) -> Match {
-    match previous {
-        Some(m) if m.length > 1 => Match {
-            length: m.length - 1,
-            distance: m.distance,
-        },
-        _ => Match::default(),
+fn next_length(pixels: &[u32], from: usize, at: usize, length: usize) -> usize {
+    match length {
+        // It ends at the same place, because something other than the limit ended it.
+        1..MAX_LENGTH => length - 1,
+        _ => match_length(pixels, from, at, length.saturating_sub(1)),
     }
 }
 
-impl Matches {
-    pub fn find(pixels: &[u32], width: usize, limits: SearchLimits) -> Self {
-        let n = pixels.len();
-        let codes = DistanceCodes::new(width);
-        let mut near: Vec<Match> = Vec::with_capacity(n);
-        let mut any: Vec<Match> = Vec::with_capacity(n);
+/// Follows the matches with the pixel to the left and the one above, which have the cheapest
+/// distances.
+struct Neighbours {
+    distances: [usize; 2],
+    lengths: [usize; 2],
+}
+
+impl Neighbours {
+    fn new(width: usize) -> Self {
+        Neighbours {
+            distances: [1, width],
+            lengths: [0; 2],
+        }
+    }
+
+    /// The longer of the two matches. This has to be called for every pixel in turn.
+    #[inline]
+    fn longest_match(&mut self, pixels: &[u32], at: usize) -> Match {
+        let mut best = Match::default();
+        for (&distance, length) in self.distances.iter().zip(&mut self.lengths) {
+            if distance <= at {
+                *length = next_length(pixels, at - distance, at, *length);
+                if *length > best.length as usize {
+                    best = Match {
+                        length: *length as u32,
+                        distance: distance as u32,
+                    };
+                }
+            }
+        }
+        best
+    }
+}
+
+/// The best match for each pixel of an image, among those that were tried.
+#[derive(Clone)]
+pub struct Matches<'a> {
+    pixels: &'a [u32],
+    width: usize,
+    codes: &'a DistanceCodes,
+    best: Vec<PackedMatch>,
+}
+
+impl<'a> Matches<'a> {
+    pub fn find(
+        pixels: &'a [u32],
+        width: usize,
+        codes: &'a DistanceCodes,
+        limits: SearchLimits,
+    ) -> Self {
         const NONE: u32 = u32::MAX;
+        /// A place in the chain is used again when the last position there is out of reach.
+        const WINDOW: usize = 1 << DISTANCE_BITS;
+        let n = pixels.len();
+        let mut found = Vec::with_capacity(n);
         let mut heads = vec![NONE; 1 << HASH_BITS];
-        let mut chain = vec![NONE; n];
+        let mut chain = vec![NONE; n.min(WINDOW)];
         // Weighs the pixels covered against the bits that the distance takes.
         let score = |m: Match| {
             let distance_bits = codes.code(m.distance as usize).ilog2();
             i64::from(m.length) * 8 - i64::from(distance_bits)
         };
 
-        let mut near_lengths = [0usize; 2];
+        let mut neighbours = Neighbours::new(width);
+        let mut best = Match::default();
         // How many pixels after the current one have the same color.
         let mut run = 0usize;
         for at in 0..n {
-            let mut best_near = Match::default();
-            for (distance, length) in [1, width].into_iter().zip(&mut near_lengths) {
-                if distance <= at {
-                    // One less than at the pixel before, unless it ended there.
-                    *length = match_length(pixels, at - distance, at, length.saturating_sub(1));
-                    if *length > best_near.length as usize {
-                        best_near = Match {
-                            length: *length as u32,
-                            distance: distance as u32,
-                        };
-                    }
-                }
-            }
-
-            let mut best = carried(any.last());
-            if best.length > 0 {
+            // The match of the pixel before goes on here, unless it ended there.
+            if best.length > 1 {
                 let from = at - best.distance as usize;
-                best.length = match_length(pixels, from, at, best.length as usize) as u32;
+                best.length = next_length(pixels, from, at, best.length as usize) as u32;
+            } else {
+                best = Match::default();
             }
-            if best_near.length > 0 && (best.length == 0 || score(best_near) >= score(best)) {
-                best = best_near;
+            let near = neighbours.longest_match(pixels, at);
+            if near.length > 0 && (best.length == 0 || score(near) >= score(best)) {
+                best = near;
             }
             if at + 1 < n {
                 // Inside a run of one color, only places with as much of the run left are of use.
-                run = match_length(pixels, at, at + 1, run.saturating_sub(1));
+                run = next_length(pixels, at, at + 1, run);
                 let next = if run == 0 { pixels[at + 1] } else { run as u32 };
                 let pair = u64::from(pixels[at]) << 32 | u64::from(next);
                 let hash = pair.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - HASH_BITS);
                 let head = &mut heads[hash as usize];
                 let mut candidate = *head;
-                chain[at] = *head;
+                chain[at % WINDOW] = *head;
                 *head = at as u32;
                 // Beating a match that is already long is rare, and comparing takes long.
                 let mut tries = if best.length < 32 {
@@ -213,49 +270,54 @@ impl Matches {
                             best = found;
                         }
                     }
-                    candidate = chain[from];
+                    candidate = chain[from % WINDOW];
                     tries -= 1;
                 }
             }
-            near.push(best_near);
-            any.push(best);
+            found.push(best.pack());
         }
-        Matches { near, any, codes }
-    }
-
-    fn copy(&self, m: Match) -> Token {
-        Token::Copy {
-            length: m.length,
-            distance_code: self.codes.code(m.distance as usize),
+        Matches {
+            pixels,
+            width,
+            codes,
+            best: found,
         }
     }
 
     /// Takes matches as they come, unless the next pixel starts a longer one.
     ///
     /// A match also has to be cheaper than its pixels are at `literal_bits` each.
-    pub fn parse_lazily(&self, pixels: &[u32], literal_bits: f64) -> Vec<Token> {
+    pub fn parse_lazily(self, literal_bits: f64) -> Parse<'a> {
         // What the two prefix symbols of a copy take, with a margin because a short copy that
         // barely pays off makes the symbols of the longer ones dearer.
         const SYMBOL_BITS: u32 = 18;
-        let mut tokens = Vec::new();
+        // The steps replace the matches in the same list, as there are never more of them.
+        let mut steps = self.best;
+        let mut count = 0;
         let mut at = 0;
-        while at < pixels.len() {
-            let m = self.any[at];
-            let next = self.any.get(at + 1).map_or(0, |m| m.length);
+        while at < steps.len() {
+            let m = steps[at].unpack();
+            let next = steps.get(at + 1).map_or(0, |m| m.unpack().length);
             let worth_it = m.length > 1 && {
                 let code = self.codes.code(m.distance as usize);
                 let bits = SYMBOL_BITS + prefix_encode(m.length).1 + prefix_encode(code).1;
                 f64::from(m.length) * literal_bits > f64::from(bits)
             };
-            if worth_it && next <= m.length {
-                tokens.push(self.copy(m));
-                at += m.length as usize;
+            let step = if worth_it && next <= m.length {
+                m
             } else {
-                tokens.push(Token::Literal(pixels[at]));
-                at += 1;
-            }
+                Match::default()
+            };
+            steps[count] = step.pack();
+            count += 1;
+            at += step.pixels();
         }
-        tokens
+        steps.truncate(count);
+        Parse {
+            pixels: self.pixels,
+            codes: self.codes,
+            steps,
+        }
     }
 
     /// Finds the cheapest way to code the image, given the bits each symbol takes.
@@ -263,11 +325,11 @@ impl Matches {
     /// `costs` has one table per group, and `group_at` tells which group codes a pixel.
     pub fn parse_cheapest(
         &self,
-        pixels: &[u32],
         cache_bits: u32,
         costs: &[Vec<f32>],
         group_at: impl Fn(usize) -> usize,
-    ) -> Vec<Token> {
+    ) -> Parse<'a> {
+        let pixels = self.pixels;
         let n = pixels.len();
         let layout = Layout::new(cache_bits);
         // For each group, the cost of every length, with its extra bits.
@@ -284,108 +346,185 @@ impl Matches {
             })
             .collect();
 
-        let mut cache = (cache_bits > 0).then(|| ColorCache::new(cache_bits));
-        // The cache holds the same colors at a pixel however the pixels before it were coded.
-        let single: Vec<Token> = pixels
-            .iter()
-            .map(|&p| match cache.as_mut().and_then(|c| c.insert(p)) {
-                Some(index) => Token::Cached(index),
-                None => Token::Literal(p),
-            })
-            .collect();
-
-        // The cheapest cost to reach each pixel, and the copy that ends there if one does.
-        let mut total = vec![f64::INFINITY; n + 1];
-        let mut arrival = vec![Match::default(); n + 1];
+        // The cache holds the same colors at a pixel however the pixels before it are coded.
+        let mut singles = Tokenizer::new(pixels, self.codes, cache_bits);
+        let mut neighbours = Neighbours::new(self.width);
+        // The cheapest cost to reach each pixel, for as many of them as a copy can reach.
+        const REACH: usize = 2 * MAX_LENGTH;
+        let mut total = vec![f64::INFINITY; REACH];
+        // The last step on the cheapest way that ends with each pixel.
+        let mut steps = vec![PackedMatch::default(); n];
         total[0] = 0.0;
         for at in 0..n {
             let group = group_at(at);
             let (table, length_costs) = (&costs[group], &length_costs[group]);
-            let here = total[at];
+            let here = std::mem::replace(&mut total[at % REACH], f64::INFINITY);
+            let mut arrive = |step: Match, cost: f64| {
+                let end = at + step.pixels();
+                if cost < total[end % REACH] {
+                    total[end % REACH] = cost;
+                    steps[end - 1] = step.pack();
+                }
+            };
             let mut literal = 0.0;
-            layout.for_each_symbol(single[at], |s| literal += table[s]);
-            if here + f64::from(literal) < total[at + 1] {
-                total[at + 1] = here + f64::from(literal);
-                arrival[at + 1] = Match::default();
-            }
-            let (near, any) = (self.near[at], self.any[at]);
-            let candidates = [near, any];
-            let count = if near.distance == any.distance { 1 } else { 2 };
+            layout.for_each_symbol(singles.token(Match::default()), |s| literal += table[s]);
+            arrive(Match::default(), here + f64::from(literal));
+
+            let near = neighbours.longest_match(pixels, at);
+            let best = self.best[at].unpack();
+            let candidates = [near, best];
+            let count = if near.distance == best.distance { 1 } else { 2 };
             for m in &candidates[2 - count..] {
                 if m.length == 0 {
                     continue;
                 }
                 let (prefix, extra_bits, _) = prefix_encode(self.codes.code(m.distance as usize));
                 let base = here + f64::from(table[layout.distance(prefix)]) + f64::from(extra_bits);
-                let mut arrive = |length: usize| {
-                    let cost = base + f64::from(length_costs[length]);
-                    if cost < total[at + length] {
-                        total[at + length] = cost;
-                        arrival[at + length] = Match {
-                            length: length as u32,
-                            distance: m.distance,
-                        };
-                    }
+                let mut arrive_after = |length: u32| {
+                    let cost = base + f64::from(length_costs[length as usize]);
+                    arrive(Match { length, ..*m }, cost);
                 };
                 // Every short length, then only the longest one of each prefix symbol.
-                let longest = m.length as usize;
-                (1..=longest.min(16)).for_each(&mut arrive);
+                (1..=m.length.min(16)).for_each(&mut arrive_after);
                 let mut step = 8;
                 let mut length = 16;
-                while length + step < longest {
+                while length + step < m.length {
                     length += step;
-                    arrive(length);
+                    arrive_after(length);
                     if length.is_power_of_two() {
                         step *= 2;
                     }
                 }
-                arrive(longest);
+                arrive_after(m.length);
             }
         }
 
-        let mut tokens = Vec::new();
+        // Go back from the end, and move the steps taken to the end of the list.
         let mut at = n;
+        let mut first = n;
         while at > 0 {
-            let m = arrival[at];
-            if m.length == 0 {
-                at -= 1;
-                tokens.push(single[at]);
-            } else {
-                at -= m.length as usize;
-                tokens.push(self.copy(m));
-            }
+            let step = steps[at - 1];
+            at -= step.unpack().pixels();
+            first -= 1;
+            steps[first] = step;
         }
-        tokens.reverse();
-        tokens
+        steps.drain(..first);
+        Parse {
+            pixels,
+            codes: self.codes,
+            steps,
+        }
     }
 }
 
-/// Replaces literals that the color cache holds with their index in it.
-pub fn use_color_cache(tokens: &[Token], pixels: &[u32], cache_bits: u32) -> Vec<Token> {
-    if cache_bits == 0 {
-        return tokens.to_vec();
+/// The image split into copies and single pixels.
+pub struct Parse<'a> {
+    pixels: &'a [u32],
+    codes: &'a DistanceCodes,
+    /// The copies in the order of the image. A single pixel is there as no match.
+    steps: Vec<PackedMatch>,
+}
+
+impl Parse<'_> {
+    /// The tokens for the image, with a color cache of this size or without one if it is zero.
+    pub fn tokens(&self, cache_bits: u32) -> impl Iterator<Item = Token> + '_ {
+        let mut tokenizer = Tokenizer::new(self.pixels, self.codes, cache_bits);
+        self.steps
+            .iter()
+            .map(move |step| tokenizer.token(step.unpack()))
     }
-    let mut cache = ColorCache::new(cache_bits);
-    let mut at = 0;
-    tokens
-        .iter()
-        .map(|&token| {
-            let covered = &pixels[at..at + token.pixels()];
-            at += covered.len();
-            if let Token::Literal(color) = token {
-                return cache.insert(color).map_or(token, Token::Cached);
-            }
+
+    /// How many bits the lengths and distances take besides their symbols.
+    pub fn extra_bits(&self) -> u64 {
+        let copies = self.steps.iter().map(|s| s.unpack());
+        copies
+            .filter(|m| m.length > 0)
+            .map(|m| {
+                let code = self.codes.code(m.distance as usize);
+                u64::from(prefix_encode(m.length).1 + prefix_encode(code).1)
+            })
+            .sum()
+    }
+}
+
+/// Turns the steps through an image into tokens, one after the other.
+struct Tokenizer<'a> {
+    /// The pixels from the current position on.
+    rest: &'a [u32],
+    codes: &'a DistanceCodes,
+    cache: Option<ColorCache>,
+}
+
+impl<'a> Tokenizer<'a> {
+    fn new(pixels: &'a [u32], codes: &'a DistanceCodes, cache_bits: u32) -> Self {
+        Tokenizer {
+            rest: pixels,
+            codes,
+            cache: (cache_bits > 0).then(|| ColorCache::new(cache_bits)),
+        }
+    }
+
+    #[inline]
+    fn token(&mut self, step: Match) -> Token {
+        let (covered, rest) = self.rest.split_at(step.pixels());
+        self.rest = rest;
+        if step.length == 0 {
+            let color = covered[0];
+            let hit = self.cache.as_mut().and_then(|c| c.insert(color));
+            return hit.map_or(Token::Literal(color), Token::Cached);
+        }
+        if let Some(cache) = &mut self.cache {
             for &color in covered {
                 cache.insert(color);
             }
-            token
-        })
-        .collect()
+        }
+        Token::Copy {
+            length: step.length,
+            distance_code: self.codes.code(step.distance as usize),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_matches_keep_the_values() {
+        assert_eq!(Match::default().pack().unpack(), Match::default());
+        for length in [1, 2, MAX_LENGTH as u32] {
+            for distance in [1, 2, MAX_DISTANCE as u32] {
+                let m = Match { length, distance };
+                assert_eq!(m.pack().unpack(), m);
+            }
+        }
+    }
+
+    #[test]
+    fn copies_reach_as_far_as_the_format_allows() {
+        let mut noise = 1u32;
+        let mut next = || {
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            noise
+        };
+        for (distance, is_in_reach) in [(MAX_DISTANCE, true), (MAX_DISTANCE + 1, false)] {
+            // The end repeats what comes after the first thousand pixels.
+            let mut pixels: Vec<u32> = (0..1000 + distance).map(|_| next()).collect();
+            pixels.extend_from_within(1000..1100);
+            let codes = DistanceCodes::new(700);
+            let limits = SearchLimits {
+                chain: 200,
+                good_length: 200,
+            };
+            let matches = Matches::find(&pixels, 700, &codes, limits);
+            let expected = Match {
+                length: 100,
+                distance: distance as u32,
+            };
+            let found = matches.best[1000 + distance].unpack();
+            assert_eq!(found == expected, is_in_reach, "{found:?}");
+        }
+    }
 
     #[test]
     fn prefix_codes_keep_the_value() {

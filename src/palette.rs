@@ -4,10 +4,10 @@ use crate::pixel::{distance, sub, OPAQUE_BLACK};
 use std::collections::HashSet;
 
 /// The distinct colors of the image in ascending order, or `None` if there are more than 256.
-pub fn collect(pixels: &[u32]) -> Option<Vec<u32>> {
+pub fn collect(pixels: impl Iterator<Item = u32>) -> Option<Vec<u32>> {
     let mut seen = HashSet::new();
     let mut previous = None;
-    for &color in pixels {
+    for color in pixels {
         if previous != Some(color) && seen.insert(color) && seen.len() > 256 {
             return None;
         }

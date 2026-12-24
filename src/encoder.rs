@@ -4,7 +4,7 @@ use crate::bit_writer::BitWriter;
 use crate::cluster::{group_tiles, Groups};
 use crate::histogram::{entropy_bits, Layout};
 use crate::huffman::PrefixCode;
-use crate::lz77::{prefix_encode, use_color_cache, Matches, SearchLimits, Token};
+use crate::lz77::{prefix_encode, DistanceCodes, Matches, Parse, SearchLimits, Token};
 use crate::palette;
 use crate::pixel::{alpha, blue, green, red, OPAQUE_BLACK};
 use crate::transform::{
@@ -70,6 +70,7 @@ impl Settings {
 }
 
 /// An image after some transforms, with what the decoder needs to undo them.
+#[derive(Clone)]
 struct Candidate {
     pixels: Vec<u32>,
     width: usize,
@@ -91,11 +92,13 @@ impl Candidate {
         }
     }
 
-    fn with_palette(pixels: &[u32], width: usize, palette: &[u32]) -> Self {
-        let packed = palette::apply(pixels, width, palette);
-        let packed_width = width.div_ceil(1 << palette::packing_bits(palette.len()));
+    fn replace_with_indices(self, palette: Vec<u32>) -> Self {
+        let packed = palette::apply(&self.pixels, self.width, &palette);
+        let packed_width = self
+            .width
+            .div_ceil(1 << palette::packing_bits(palette.len()));
         Candidate {
-            palette: Some(palette.to_vec()),
+            palette: Some(palette),
             ..Candidate::plain(packed, packed_width)
         }
     }
@@ -106,15 +109,8 @@ impl Candidate {
         self
     }
 
-    fn predict(mut self, height: usize, tile_bits: u32, settings: &Settings) -> Self {
-        let (pixels, map) = predict_spatially(
-            &self.pixels,
-            self.width,
-            height,
-            tile_bits,
-            settings.predictors,
-        );
-        self.pixels = pixels;
+    fn predict(mut self, tile_bits: u32, settings: &Settings) -> Self {
+        let map = predict_spatially(&mut self.pixels, self.width, tile_bits, settings.predictors);
         self.predictors = Some(map);
         self
     }
@@ -130,15 +126,15 @@ impl Candidate {
             chain: 4,
             good_length: 16,
         };
-        let tokens = Matches::find(&self.pixels, self.width, limits)
-            .parse_lazily(&self.pixels, literal_bits(&self.pixels));
+        let codes = DistanceCodes::new(self.width);
+        let parse = Matches::find(&self.pixels, self.width, &codes, limits)
+            .parse_lazily(literal_bits(&self.pixels));
         let cost = [0, 8].map(|cache_bits| {
             let layout = Layout::new(cache_bits);
-            let tokens = use_color_cache(&tokens, &self.pixels, cache_bits);
-            layout.cost(&layout.count(&tokens)) + extra_bits(&tokens)
+            layout.cost(&layout.count(parse.tokens(cache_bits)))
         });
         let palette_bits = self.palette.as_ref().map_or(0, |p| p.len() * 12);
-        cost[0].min(cost[1]) + palette_bits as f64
+        cost[0].min(cost[1]) + parse.extra_bits() as f64 + palette_bits as f64
     }
 
     fn write(&self, height: usize, settings: &Settings, mut out: BitWriter) -> Vec<u8> {
@@ -170,65 +166,88 @@ impl Candidate {
     }
 }
 
-pub fn encode_vp8l(pixels: &[u32], width: usize, height: usize, effort: Effort) -> Vec<u8> {
-    let has_alpha = pixels.iter().any(|&p| alpha(p) != 255);
-    encode_after(pixels, width, height, effort, || {
-        let mut out = BitWriter::default();
-        out.write(0x2f, 8);
-        out.write(width as u32 - 1, 14);
-        out.write(height as u32 - 1, 14);
-        out.write(u32::from(has_alpha), 1);
-        out.write(0, 3);
-        out
-    })
+/// The candidates that may turn out to be the smallest.
+struct Shortlist {
+    /// Estimates more than this many times the lowest one are never the smallest in practice.
+    margin: f64,
+    /// The candidates with their estimated sizes.
+    list: Vec<(f64, Candidate)>,
+}
+
+impl Shortlist {
+    /// Adds a candidate, and drops the ones that have no chance any more.
+    fn add(&mut self, candidate: Candidate) {
+        self.list.push((candidate.quick_cost(), candidate));
+        let lowest = self.list.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+        self.list.retain(|c| c.0 <= lowest * self.margin);
+    }
+}
+
+pub fn encode_vp8l(
+    pixels: impl Iterator<Item = u32> + Clone,
+    width: usize,
+    height: usize,
+    effort: Effort,
+) -> Vec<u8> {
+    let has_alpha = pixels.clone().any(|p| alpha(p) != 255);
+    let mut out = BitWriter::default();
+    out.write(0x2f, 8);
+    out.write(width as u32 - 1, 14);
+    out.write(height as u32 - 1, 14);
+    out.write(u32::from(has_alpha), 1);
+    out.write(0, 3);
+    encode_after(&out, pixels, width, height, effort)
 }
 
 /// Encodes the alpha channel of a lossy image, as a stream without a header.
 pub fn encode_alpha_stream(
-    alpha: impl Iterator<Item = u8>,
+    alpha: impl Iterator<Item = u8> + Clone,
     width: usize,
     height: usize,
     effort: Effort,
 ) -> Vec<u8> {
-    let pixels: Vec<u32> = alpha.map(|a| OPAQUE_BLACK | u32::from(a) << 8).collect();
-    encode_after(&pixels, width, height, effort, BitWriter::default)
+    let pixels = alpha.map(|a| OPAQUE_BLACK | u32::from(a) << 8);
+    encode_after(&BitWriter::default(), pixels, width, height, effort)
 }
 
-/// Encodes an image after what `header` gives.
+/// Encodes an image after a header.
 fn encode_after(
-    pixels: &[u32],
+    header: &BitWriter,
+    pixels: impl Iterator<Item = u32> + Clone,
     width: usize,
     height: usize,
     effort: Effort,
-    header: impl Fn() -> BitWriter,
 ) -> Vec<u8> {
     let settings = Settings::new(effort);
-
-    // Estimates this far above the lowest one are never the smallest in practice.
-    let margin = if settings.try_all { 1.25 } else { 1.0 };
-    let candidates: Vec<(f64, Candidate)> = candidates(pixels, width, height, &settings)
+    find_candidates(pixels, width, height, &settings)
+        .list
         .into_iter()
-        .map(|c| (c.quick_cost(), c))
-        .collect();
-    let lowest = candidates.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
-    candidates
-        .iter()
-        .filter(|(cost, _)| *cost <= lowest * margin)
-        .map(|(_, c)| c.write(height, &settings, header()))
+        .map(|(_, c)| c.write(height, &settings, header.clone()))
         .min_by_key(Vec::len)
         .unwrap_or_default()
 }
 
-/// The combinations of transforms that are worth trying on this image.
-fn candidates(pixels: &[u32], width: usize, height: usize, settings: &Settings) -> Vec<Candidate> {
-    let plain = || Candidate::plain(pixels.to_vec(), width);
+/// Tries the combinations of transforms that are worth it on this image.
+fn find_candidates(
+    pixels: impl Iterator<Item = u32> + Clone,
+    width: usize,
+    height: usize,
+    settings: &Settings,
+) -> Shortlist {
+    // A new copy of the image for every candidate, so that none has to be kept.
+    let plain = || Candidate::plain(pixels.clone().collect(), width);
     let tile_bits = tile_bits_for(width, height, 4, settings.max_tiles);
     let color_tile_bits = tile_bits.max(5);
-    let mut list = Vec::new();
+    let mut shortlist = Shortlist {
+        margin: if settings.try_all { 1.25 } else { 1.0 },
+        list: Vec::new(),
+    };
 
-    let palette = palette::collect(pixels);
+    let palette = palette::collect(pixels.clone());
     let has_palette = palette.is_some();
     if let Some(sorted) = palette {
+        // The index of a gray value works as well as the value itself.
+        let is_gray = sorted.iter().all(|&p| is_opaque_gray(p));
         let mut palettes = vec![sorted];
         if settings.try_all {
             let mut similar = palettes[0].clone();
@@ -238,36 +257,33 @@ fn candidates(pixels: &[u32], width: usize, height: usize, settings: &Settings) 
             }
         }
         for palette in palettes {
-            list.push(Candidate::with_palette(pixels, width, &palette));
-            list.push(
-                Candidate::with_palette(pixels, width, &palette)
-                    .predict(height, tile_bits, settings),
-            );
+            let indexed = plain().replace_with_indices(palette);
+            shortlist.add(indexed.clone());
+            shortlist.add(indexed.predict(tile_bits, settings));
         }
-        // The index of a gray value works as well as the value itself.
-        if pixels.iter().all(|&p| is_opaque_gray(p)) {
-            return list;
+        if is_gray {
+            return shortlist;
         }
     } else {
-        list.push(plain());
+        shortlist.add(plain());
     }
-    list.push(
+    shortlist.add(
         plain()
             .subtract_green()
-            .predict(height, tile_bits, settings)
+            .predict(tile_bits, settings)
             .decorrelate(height, color_tile_bits),
     );
     if settings.try_all {
         if !has_palette {
-            list.push(plain().subtract_green());
+            shortlist.add(plain().subtract_green());
         }
-        list.push(
+        shortlist.add(
             plain()
-                .predict(height, tile_bits, settings)
+                .predict(tile_bits, settings)
                 .decorrelate(height, color_tile_bits),
         );
     }
-    list
+    shortlist
 }
 
 fn is_opaque_gray(p: u32) -> bool {
@@ -299,53 +315,41 @@ fn literal_bits(pixels: &[u32]) -> f64 {
     bits / pixels.len() as f64
 }
 
-fn extra_bits(tokens: &[Token]) -> f64 {
-    tokens
-        .iter()
-        .map(|&token| match token {
-            Token::Copy {
-                length,
-                distance_code,
-            } => f64::from(prefix_encode(length).1 + prefix_encode(distance_code).1),
-            _ => 0.0,
-        })
-        .sum()
-}
-
-/// Picks the color cache size that makes these tokens cheapest.
-fn choose_cache(tokens: &[Token], pixels: &[u32], choices: &[u32]) -> (u32, Vec<Token>) {
-    let mut best = (f64::INFINITY, 0, Vec::new());
+/// Picks the color cache size that makes the tokens cheapest.
+fn choose_cache(parse: &Parse, choices: &[u32]) -> u32 {
+    let mut best = (f64::INFINITY, 0);
     for &bits in choices {
         let layout = Layout::new(bits);
-        let tokens = use_color_cache(tokens, pixels, bits);
-        let cost = layout.cost(&layout.count(&tokens));
+        let cost = layout.cost(&layout.count(parse.tokens(bits)));
         if cost < best.0 {
-            best = (cost, bits, tokens);
+            best = (cost, bits);
         }
     }
-    (best.1, best.2)
+    best.1
 }
 
 /// Writes the transform data and maps, which always use a single group of codes.
 fn write_small_image(pixels: &[u32], width: usize, settings: &Settings, out: &mut BitWriter) {
-    let matches = Matches::find(pixels, width, settings.search);
-    let tokens = matches.parse_lazily(pixels, literal_bits(pixels));
-    let (cache_bits, mut tokens) = choose_cache(&tokens, pixels, settings.cache_bits);
+    let codes = DistanceCodes::new(width);
+    let matches = Matches::find(pixels, width, &codes, settings.search);
+    let mut parse = matches.clone().parse_lazily(literal_bits(pixels));
+    let cache_bits = choose_cache(&parse, settings.cache_bits);
     let layout = Layout::new(cache_bits);
-    let mut counts = layout.count(&tokens);
-    let mut cost = layout.cost(&counts) + extra_bits(&tokens);
+    let mut counts = layout.count(parse.tokens(cache_bits));
+    let mut cost = layout.cost(&counts) + parse.extra_bits() as f64;
     for _ in 0..settings.parses {
         let costs = [layout.symbol_costs(&counts)];
-        let new_tokens = matches.parse_cheapest(pixels, cache_bits, &costs, |_| 0);
-        let new_counts = layout.count(&new_tokens);
-        let new_cost = layout.cost(&new_counts) + extra_bits(&new_tokens);
+        let new_parse = matches.parse_cheapest(cache_bits, &costs, |_| 0);
+        let new_counts = layout.count(new_parse.tokens(cache_bits));
+        let new_cost = layout.cost(&new_counts) + new_parse.extra_bits() as f64;
         if new_cost >= cost {
             break;
         }
-        (tokens, counts, cost) = (new_tokens, new_counts, new_cost);
+        (parse, counts, cost) = (new_parse, new_counts, new_cost);
     }
     write_cache_info(cache_bits, out);
-    write_tokens(&tokens, &Groups::single(counts), layout, width, out);
+    let groups = Groups::single(counts);
+    write_tokens(parse.tokens(cache_bits), &groups, layout, width, out);
 }
 
 fn write_main_image(
@@ -355,14 +359,15 @@ fn write_main_image(
     settings: &Settings,
     out: &mut BitWriter,
 ) {
-    let matches = Matches::find(pixels, width, settings.search);
-    let tokens = matches.parse_lazily(pixels, literal_bits(pixels));
-    let (cache_bits, mut tokens) = choose_cache(&tokens, pixels, settings.cache_bits);
+    let codes = DistanceCodes::new(width);
+    let matches = Matches::find(pixels, width, &codes, settings.search);
+    let mut parse = matches.clone().parse_lazily(literal_bits(pixels));
+    let cache_bits = choose_cache(&parse, settings.cache_bits);
     let layout = Layout::new(cache_bits);
     let tile_bits = tile_bits_for(width, height, 4, settings.max_tiles);
-    let group = |tokens: &[Token]| {
+    let group = |parse: &Parse| {
         group_tiles(
-            tokens,
+            parse.tokens(cache_bits),
             layout,
             width,
             height,
@@ -371,20 +376,24 @@ fn write_main_image(
         )
     };
 
+    // Each parse goes before the next one is made, because they take a lot of memory.
     if settings.parses > 0 {
-        let costs = [layout.symbol_costs(&layout.count(&tokens))];
-        tokens = matches.parse_cheapest(pixels, cache_bits, &costs, |_| 0);
+        let costs = [layout.symbol_costs(&layout.count(parse.tokens(cache_bits)))];
+        drop(parse);
+        parse = matches.parse_cheapest(cache_bits, &costs, |_| 0);
     }
-    let mut groups = group(&tokens);
+    let mut groups = group(&parse);
     for _ in 0..settings.parses {
         let costs: Vec<_> = groups
             .counts
             .iter()
             .map(|c| layout.symbol_costs(c))
             .collect();
-        tokens = matches.parse_cheapest(pixels, cache_bits, &costs, |at| groups.at(at, width));
-        groups = group(&tokens);
+        drop(parse);
+        parse = matches.parse_cheapest(cache_bits, &costs, |at| groups.at(at, width));
+        groups = group(&parse);
     }
+    drop(matches);
 
     write_cache_info(cache_bits, out);
     if groups.counts.len() == 1 {
@@ -399,7 +408,7 @@ fn write_main_image(
             .collect();
         write_small_image(&map, groups.tiles_wide, settings, out);
     }
-    write_tokens(&tokens, &groups, layout, width, out);
+    write_tokens(parse.tokens(cache_bits), &groups, layout, width, out);
 }
 
 fn write_cache_info(cache_bits: u32, out: &mut BitWriter) {
@@ -410,7 +419,7 @@ fn write_cache_info(cache_bits: u32, out: &mut BitWriter) {
 }
 
 fn write_tokens(
-    tokens: &[Token],
+    tokens: impl Iterator<Item = Token>,
     groups: &Groups,
     layout: Layout,
     width: usize,
@@ -426,7 +435,7 @@ fn write_tokens(
         })
         .collect();
     let mut at = 0;
-    for &token in tokens {
+    for token in tokens {
         let [green, red, blue, alpha, distance] = &codes[groups.at(at, width)];
         match token {
             Token::Literal(color) => {

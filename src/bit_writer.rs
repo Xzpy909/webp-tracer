@@ -1,5 +1,5 @@
 /// Writes bits starting from the least significant bit of each byte.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct BitWriter {
     bytes: Vec<u8>,
     pending: u64,

@@ -79,9 +79,9 @@ impl Layout {
         }
     }
 
-    pub fn count(self, tokens: &[Token]) -> Vec<u32> {
+    pub fn count(self, tokens: impl Iterator<Item = Token>) -> Vec<u32> {
         let mut counts = vec![0; self.len()];
-        for &token in tokens {
+        for token in tokens {
             self.for_each_symbol(token, |s| counts[s] += 1);
         }
         counts
