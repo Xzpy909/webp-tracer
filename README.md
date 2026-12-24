@@ -87,26 +87,34 @@ webp-tracer `Default`, took 0.36 s. `dwebp` 1.3.2 took 0.29 s for its decoding s
 
 ### Decoding
 
-Decoding the 11 images below at qualities 75 and 90 took 0.31 s in total. `dwebp` 1.3.2 took 0.24 s
-for its decoding step.
+Decoding 11 images (photos, a scan, a logo, a screenshot and a gray page) at qualities 75 and 90
+took 0.31 s in total. `dwebp` 1.3.2 took 0.24 s for its decoding step.
 
 ### Encoding
 
-Averages over 11 images (photos, a scan, a logo, a screenshot and a gray page) at qualities 30, 50,
-75 and 90. The sizes compare files of equal quality with those of `cwebp -m 4`, by PSNR and by
-SSIM (BD-rate). Negative is smaller.
+The encoder is tuned for how images look, not for the smallest squared error. It spends more bits
+where errors show, such as in smooth areas, and fewer in busy ones. It also keeps the brightness of
+sharp edges between colors, although the format stores color at half the size.
 
-| Encoder | Size at equal PSNR | Size at equal SSIM | Time |
-|---|---:|---:|---:|
-| webp-tracer `Fast` | -1.1% | +3.0% | 1.1x |
-| webp-tracer `Default` | -4.8% | +0.1% | 5x |
-| webp-tracer `Best` | -5.7% | -0.9% | 17x |
-| cwebp `-m 4` | 0 | 0 | 1x |
-| cwebp `-m 4 -sns 0` | -2.3% | +3.0% | 1x |
-| cwebp `-m 6` | -2.4% | -0.3% | 2x |
+Averages over 20 images that were not used for the tuning (photos, drawings, comic pages and
+screenshots), at qualities 45, 68, 84 and 93. The sizes compare files of equal quality with those of
+`cwebp -m 4` (BD-rate), and negative is smaller. CVVDP, here for a 24-inch Full HD display, and
+SSIMULACRA2 estimate how much of the difference people see. PSNR only measures the squared error.
 
-Neither number says how the images look. The encoder is not tuned for the eye yet, and at equal
-SSIM the screenshot is 12% larger than with `cwebp`.
+| Encoder | Size at equal CVVDP | at equal SSIMULACRA2 | at equal PSNR | Time |
+|---|---:|---:|---:|---:|
+| webp-tracer `Fast` | -20% | -11% | +14% | 1.4x |
+| webp-tracer `Default` | -24% | -14% | +8% | 3.6x |
+| webp-tracer `Best` | -24% | -15% | +8% | 9x |
+| cwebp `-m 4` | 0 | 0 | 0 | 1x |
+| cwebp `-m 4 -sharp_yuv` | -3% | -5% | -4% | 1.6x |
+| cwebp `-m 6 -sharp_yuv` | -7% | -8% | -6% | 2.7x |
+
+Black and white comic pages gain the least. With `Default` they are 6% smaller at equal CVVDP, while
+the other kinds of images are all about 26% smaller.
+
+`encode_lossy` needs about 10 bytes of memory per pixel for large images, or 15 with transparency.
+The pixels that you pass in come on top.
 
 ## Tests
 
