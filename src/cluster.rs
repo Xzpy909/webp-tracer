@@ -77,6 +77,36 @@ impl Tile {
     }
 }
 
+/// How many groups to price a tile for at once.
+const LANES: usize = 8;
+
+/// The bits that the symbols take in up to [`LANES`] groups, for each symbol.
+struct CostTables(Vec<[f32; LANES]>);
+
+impl CostTables {
+    fn new(costs: &[Vec<f32>], symbols: usize) -> Self {
+        // Groups that are not there are never the cheapest.
+        let mut lanes = vec![[f32::INFINITY; LANES]; symbols];
+        for (i, costs) in costs.iter().enumerate() {
+            for (lanes, &cost) in lanes.iter_mut().zip(costs) {
+                lanes[i] = cost;
+            }
+        }
+        CostTables(lanes)
+    }
+
+    /// The bits for a tile in each group.
+    fn price(&self, tile: &Tile) -> [f32; LANES] {
+        let mut sums = [0.0; LANES];
+        for (symbol, count) in tile.counts() {
+            for (sum, cost) in sums.iter_mut().zip(&self.0[symbol]) {
+                *sum += cost * count as f32;
+            }
+        }
+        sums
+    }
+}
+
 fn collect_tiles(
     tokens: impl Iterator<Item = Token>,
     layout: Layout,
@@ -172,10 +202,17 @@ fn move_tiles(
             .iter()
             .map(|c| layout.smoothed_costs(c, global))
             .collect();
+        let tables: Vec<CostTables> = costs
+            .chunks(LANES)
+            .map(|costs| CostTables::new(costs, layout.len()))
+            .collect();
+        let mut prices = Vec::with_capacity(tables.len());
         for (tile, group) in tiles.iter().zip(of_tile.iter_mut()) {
-            let mut best = tile.cost(&costs[*group]);
-            for (candidate, table) in costs.iter().enumerate() {
-                let cost = tile.cost(table);
+            prices.clear();
+            prices.extend(tables.iter().map(|table| table.price(tile)));
+            // It only moves if that saves something.
+            let mut best = prices.as_flattened()[*group];
+            for (candidate, &cost) in prices.as_flattened().iter().enumerate() {
                 if cost < best {
                     best = cost;
                     *group = candidate;

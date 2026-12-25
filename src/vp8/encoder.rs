@@ -3,11 +3,14 @@
 use super::bool_writer::BoolWriter;
 use super::costs::{
     block_mode_path, chroma_mode_bits, dequantize, luma_mode_bits, visit_bits, BlockContext,
-    BlockType, Costs, TokenBit,
+    BlockType, Costs, Levels, TokenBit,
 };
-use super::dct::{forward_dct, forward_wht, inverse_wht, Block};
-use super::perception::{measure, Segments, Visibility, Weights};
-use super::predict::{predict, predict_block, BlockMode, Mode, Workspace, STRIDE};
+use super::dct::{forward_wht, inverse_wht, Block};
+use super::lanes::{
+    self, block_of, quantize_batch, transform_differences, Batch, Pixels, Scale, LANES,
+};
+use super::perception::{chroma_weights, luma_weights, measure, Segments, Visibility};
+use super::predict::{predict, predict_all, store_pixels, BlockMode, Mode, Workspace, STRIDE};
 use super::quantize::{quantize_best, quantize_simply};
 use super::tables::{
     CoefficientProbabilities, BLOCK_MODES, COEFFICIENT_UPDATES, DEFAULT_COEFFICIENTS,
@@ -82,6 +85,13 @@ impl Settings {
     }
 }
 
+impl Settings {
+    /// Whether the levels of a chosen mode differ from those while it was tried out.
+    fn improves_final_levels(&self) -> bool {
+        self.optimize_final_levels && !self.optimize_all_levels
+    }
+}
+
 /// Which modes may be used. Fewer of them make the first partition smaller.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AllowedModes {
@@ -143,6 +153,24 @@ struct CodedChroma {
     blocks: [CodedBlock; 8],
 }
 
+/// The levels of a block and what the decoder makes of them.
+struct QuantizedBlock {
+    levels: Levels,
+    residual: Residual,
+}
+
+impl QuantizedBlock {
+    fn new(levels: Levels, scale: &Scale) -> Self {
+        QuantizedBlock {
+            levels,
+            residual: Residual {
+                coefficients: dequantize(&levels, scale.steps),
+                has_ac: levels.end > 1,
+            },
+        }
+    }
+}
+
 /// A way to code a part of a macroblock.
 struct Trial<const BLOCKS: usize> {
     levels: [Block; BLOCKS],
@@ -162,31 +190,55 @@ fn visible_error(from: &Block, to: &Block, weights: &[f32; 16], first: usize) ->
     sum
 }
 
+/// The sum of the squared differences between the source and the block that starts at `at`.
 #[inline]
-fn squared_error(work: &[u8], source: &[u8], source_stride: usize, size: usize) -> f32 {
-    let rows = work.chunks(STRIDE).zip(source.chunks(source_stride));
-    rows.take(size)
-        .map(|(a, b)| {
-            let pairs = a[..size].iter().zip(&b[..size]);
-            pairs
-                .map(|(&a, &b)| (i32::from(a) - i32::from(b)).pow(2))
-                .sum::<i32>()
-        })
-        .sum::<i32>() as f32
-}
-
-/// The coefficients of what the prediction in `work` leaves of the source.
-#[inline]
-fn transform_difference(work: &[u8], source: &[u8], source_stride: usize) -> Block {
-    let mut differences = [0; 16];
-    for y in 0..4 {
-        let predicted = &work[y * STRIDE..][..4];
-        let wanted = &source[y * source_stride..][..4];
-        for x in 0..4 {
-            differences[4 * y + x] = i16::from(wanted[x]) - i16::from(predicted[x]);
+fn squared_error<const SIZE: usize>(
+    work: &Workspace,
+    at: usize,
+    source: &[u8],
+    source_stride: usize,
+) -> f32 {
+    let mut sum = 0;
+    for y in 0..SIZE {
+        let predicted = &work[at + y * STRIDE..][..SIZE];
+        let wanted = &source[y * source_stride..][..SIZE];
+        for x in 0..SIZE {
+            sum += (i32::from(predicted[x]) - i32::from(wanted[x])).pow(2);
         }
     }
-    forward_dct(&differences)
+    sum as f32
+}
+
+/// The 4x4 block at the start of these pixels.
+#[inline]
+fn load_block(pixels: &[u8], stride: usize) -> Pixels {
+    let mut block = [0; 16];
+    for (y, row) in block.chunks_exact_mut(4).enumerate() {
+        row.copy_from_slice(&pixels[y * stride..][..4]);
+    }
+    block
+}
+
+/// The coefficients of what the predictions of some 4x4 blocks leave of the source.
+///
+/// `at` gives the place of each block in the prediction, and that in the source.
+fn transform_blocks(
+    at: impl Fn(usize) -> (usize, usize),
+    work: &Workspace,
+    source: &[u8],
+    stride: usize,
+) -> [Block; 16] {
+    let mut coefficients = [[0; 16]; 16];
+    for (batch, out) in coefficients.chunks_exact_mut(LANES).enumerate() {
+        let places = std::array::from_fn(|lane| at(batch * LANES + lane));
+        let sources = places.map(|(_, from)| load_block(&source[from..], stride));
+        let predicted = places.map(|(at, _)| load_block(&work[at..], STRIDE));
+        let transformed = transform_differences(&sources, &predicted);
+        for (lane, out) in out.iter_mut().enumerate() {
+            *out = block_of(&transformed, lane);
+        }
+    }
+    coefficients
 }
 
 /// How precisely to code each macroblock.
@@ -230,11 +282,27 @@ struct Current<'a> {
     mb_x: usize,
     mb_y: usize,
     steps: &'a Steps,
-    weights: Weights,
-    /// How much of the rounding errors in the tint around it to make up for.
-    spread: f32,
+    visibility: &'a Visibility,
     /// How visible an error has to be to spend a bit on it.
     lambda: f32,
+}
+
+/// How to turn the luma of a macroblock into levels.
+struct LumaScales {
+    blocks: [Scale; 16],
+    /// For the first coefficients of the blocks, after a transform of their own.
+    dc: Scale,
+}
+
+impl LumaScales {
+    fn new(current: &Current) -> Self {
+        let &Current { steps, lambda, .. } = current;
+        let (blocks, dc) = luma_weights(current.visibility);
+        LumaScales {
+            blocks: blocks.map(|weights| Scale::new(steps.luma, weights, lambda)),
+            dc: Scale::new(steps.luma_dc, dc, lambda),
+        }
+    }
 }
 
 /// Codes the picture once with fixed probabilities.
@@ -271,8 +339,7 @@ impl<'a> Pass<'a> {
             mb_x,
             mb_y,
             steps: &self.plan.steps[usize::from(self.plan.segments.map[index])],
-            weights: Weights::new(&self.plan.visibility[index]),
-            spread: self.plan.visibility[index].spread,
+            visibility: &self.plan.visibility[index],
             // Found by trying values, like the other numbers here.
             lambda: 0.0126 * step * step,
         }
@@ -336,13 +403,16 @@ impl<'a> Pass<'a> {
     ) -> LumaMode {
         let (x, y) = (current.mb_x * 16, current.mb_y * 16);
         let mut edges: Workspace = [0; 17 * STRIDE];
-        load_edges(&mut edges, &self.decoded[0], x, y, 16);
+        load_edges::<16>(&mut edges, &self.decoded[0], x, y);
         load_top_right(&mut edges, &self.decoded[0], x, y);
+        let scales = LumaScales::new(current);
 
-        let (whole_mode, whole, whole_pixels) = self.code_whole(current, &edges, (top, left));
+        let (whole_mode, whole, whole_pixels) =
+            self.code_whole(current, &scales, &edges, (top, left));
         let blocks = if self.allowed == AllowedModes::All {
             self.try_blocks(
                 current,
+                &scales,
                 &edges,
                 (top_modes, left_modes),
                 (top, left),
@@ -362,7 +432,7 @@ impl<'a> Pass<'a> {
                 top_modes[i] = modes[12 + i];
                 left_modes[i] = modes[4 * i + 3];
             }
-            store_block(&pixels, &mut self.decoded[0], x, y, 16);
+            store_block::<16>(&pixels, &mut self.decoded[0], x, y);
             LumaMode::Blocks(modes)
         } else {
             *top_modes = [whole_mode.into(); 4];
@@ -379,7 +449,7 @@ impl<'a> Pass<'a> {
                 let block = CodedBlock::new(levels, has_coefficients, block_type, sides);
                 self.blocks.push(block);
             }
-            store_block(&whole_pixels, &mut self.decoded[0], x, y, 16);
+            store_block::<16>(&whole_pixels, &mut self.decoded[0], x, y);
             LumaMode::Whole(whole_mode)
         }
     }
@@ -387,24 +457,16 @@ impl<'a> Pass<'a> {
     fn quantize(
         &self,
         coefficients: &Block,
-        steps: [i32; 2],
-        weights: &[f32; 16],
+        scale: &Scale,
         lambda: f32,
         block: BlockContext,
         is_final: bool,
-    ) -> Block {
+    ) -> Levels {
         if self.settings.optimize_all_levels || (is_final && self.settings.optimize_final_levels) {
             // Dropping coefficients blurs, so bits count less here than between modes.
-            quantize_best(
-                coefficients,
-                steps,
-                weights,
-                &self.costs,
-                0.6 * lambda,
-                block,
-            )
+            quantize_best(coefficients, scale, &self.costs, 0.6 * lambda, block)
         } else {
-            quantize_simply(coefficients, steps, weights, lambda, block.first())
+            quantize_simply(coefficients, scale, block.first())
         }
     }
 
@@ -412,23 +474,19 @@ impl<'a> Pass<'a> {
     fn code_whole(
         &self,
         current: &Current,
+        scales: &LumaScales,
         edges: &Workspace,
         (top, left): (&Neighbours, &Neighbours),
     ) -> (Mode, Trial<17>, Workspace) {
-        let Current {
-            steps,
-            weights,
-            lambda,
-            ..
-        } = current;
+        let lambda = current.lambda;
         let plane = self.wanted_luma();
         let source = &plane.pixels[(current.mb_y * plane.stride + current.mb_x) * 16..];
         // The closest prediction is nearly always the best one, so only that one is coded.
         let mut best = (f32::INFINITY, Mode::Dc, *edges);
         for &mode in self.whole_modes() {
             let mut work = *edges;
-            predict(&mut work, 16, mode, current.mb_y > 0, current.mb_x > 0);
-            let missing = squared_error(&work[block_offset(0, 4)..], source, plane.stride, 16);
+            predict::<16>(&mut work, mode, current.mb_y > 0, current.mb_x > 0);
+            let missing = squared_error::<16>(&work, block_offset(0, 4), source, plane.stride);
             // About the usual weight of an error that will mostly be coded.
             let score = 0.25 * missing + lambda * self.costs.bits(&luma_mode_bits(mode));
             if score < best.0 {
@@ -441,47 +499,38 @@ impl<'a> Pass<'a> {
             has_coefficients: [false; 17],
             score: 0.0,
         };
-        let coefficients: [Block; 16] = std::array::from_fn(|i| {
-            let from = (i / 4 * plane.stride + i % 4) * 4;
-            transform_difference(&work[block_offset(i, 4)..], &source[from..], plane.stride)
-        });
+        let place = |i: usize| (block_offset(i, 4), (i / 4 * plane.stride + i % 4) * 4);
+        let coefficients = transform_blocks(place, &work, source, plane.stride);
         let context = BlockContext::new(BlockType::LumaDc, top.luma_dc, left.luma_dc);
         let second = forward_wht(&coefficients.map(|c| c[0]));
-        let levels = self.quantize(
-            &second,
-            steps.luma_dc,
-            &weights.luma_dc,
-            *lambda,
-            context,
-            true,
-        );
+        let levels = self.quantize(&second, &scales.dc, lambda, context, true);
         let mut bits = self.costs.bits(&luma_mode_bits(mode)) + self.costs.bits(&[(true, 145)]);
         bits += self.costs.block(&levels, context);
-        let decoded = dequantize(&levels, steps.luma_dc);
-        let mut error = visible_error(&second, &decoded, &weights.luma_dc, 0);
+        let decoded = dequantize(&levels, scales.dc.steps);
+        let mut error = visible_error(&second, &decoded, &scales.dc.weights, 0);
         let first_coefficients = inverse_wht(&decoded);
-        trial.has_coefficients[0] = levels != [0; 16];
-        trial.levels[0] = levels;
+        trial.has_coefficients[0] = levels.end > 0;
+        trial.levels[0] = levels.levels;
 
         let (mut top, mut left) = (top.luma, left.luma);
         for (i, coefficients) in coefficients.iter().enumerate() {
             let (top, left) = (&mut top[i % 4], &mut left[i / 4]);
             let context = BlockContext::new(BlockType::LumaWithoutDc, *top, *left);
-            let weights = &weights.luma[i];
-            let levels = self.quantize(coefficients, steps.luma, weights, *lambda, context, true);
+            let scale = &scales.blocks[i];
+            let levels = self.quantize(coefficients, scale, lambda, context, true);
             bits += self.costs.block(&levels, context);
-            let has_ac = levels != [0; 16];
-            let mut decoded = dequantize(&levels, steps.luma);
-            error += visible_error(coefficients, &decoded, weights, 1);
+            let has_ac = levels.end > 1;
+            let mut decoded = dequantize(&levels, scale.steps);
+            error += visible_error(coefficients, &decoded, &scale.weights, 1);
             decoded[0] = first_coefficients[i];
             let residual = Residual {
                 coefficients: decoded,
                 has_ac,
             };
-            residual.add_to(&mut work[block_offset(i, 4)..], STRIDE);
+            residual.add_to(&mut work, block_offset(i, 4));
             *top = has_ac;
             *left = has_ac;
-            trial.levels[i + 1] = levels;
+            trial.levels[i + 1] = levels.levels;
             trial.has_coefficients[i + 1] = has_ac;
         }
         trial.score = error + lambda * bits;
@@ -502,12 +551,13 @@ impl<'a> Pass<'a> {
     fn try_blocks(
         &self,
         current: &Current,
+        scales: &LumaScales,
         edges: &Workspace,
         (top_modes, left_modes): (&[BlockMode; 4], &[BlockMode; 4]),
         (top, left): (&Neighbours, &Neighbours),
         limit: f32,
     ) -> Option<([BlockMode; 16], Trial<16>, Workspace)> {
-        let Current { steps, lambda, .. } = current;
+        let lambda = current.lambda;
         let plane = self.wanted_luma();
         let source = &plane.pixels[(current.mb_y * plane.stride + current.mb_x) * 16..];
         let mut work = *edges;
@@ -523,55 +573,118 @@ impl<'a> Pass<'a> {
             let (column, row) = (i % 4, i / 4);
             let at = block_offset(i, 4);
             let source = &source[(row * plane.stride + column) * 4..];
-            let weights = &current.weights.luma[i];
+            let scale = &scales.blocks[i];
             let mode_costs = self.costs.block_mode(top_modes[column], left_modes[row]);
             let context = BlockContext::new(BlockType::Luma, top[column], left[row]);
+            let wanted = load_block(source, plane.stride);
+            let predictions = predict_all(&work, at);
             // Modes that are cheap and whose prediction alone is close are the most promising.
             let mut order = BlockMode::ALL.map(|mode| (0.0, mode));
             if self.settings.block_modes < order.len() {
-                for (score, mode) in &mut order {
-                    predict_block(&mut work, at, *mode);
-                    let missing = squared_error(&work[at..], source, plane.stride, 4);
-                    *score = MISSING * weights[0] * missing + lambda * mode_costs[*mode as usize];
+                for ((score, mode), prediction) in order.iter_mut().zip(&predictions) {
+                    let missing = lanes::squared_error(prediction, &wanted) as f32;
+                    *score =
+                        MISSING * scale.weights[0] * missing + lambda * mode_costs[*mode as usize];
                 }
                 order.sort_by(|a, b| a.0.total_cmp(&b.0));
             }
-
-            let attempt = |work: &mut Workspace, mode: BlockMode, is_final: bool| {
-                predict_block(work, at, mode);
-                let missing = transform_difference(&work[at..], source, plane.stride);
-                let levels =
-                    self.quantize(&missing, steps.luma, weights, *lambda, context, is_final);
-                let residual = Residual {
-                    coefficients: dequantize(&levels, steps.luma),
-                    has_ac: levels[1..] != [0; 15],
-                };
-                let bits = mode_costs[mode as usize] + self.costs.block(&levels, context);
-                let error = visible_error(&missing, &residual.coefficients, weights, 0);
-                (error + lambda * bits, mode, levels, residual)
-            };
-            let mut best = (f32::INFINITY, BlockMode::Dc);
-            for &(_, mode) in order.iter().take(self.settings.block_modes) {
-                let (score, ..) = attempt(&mut work, mode, false);
-                if score < best.0 {
-                    best = (score, mode);
-                }
-            }
-            // The last attempt has to be the one to keep, as it leaves its prediction.
-            let (score, mode, levels, residual) = attempt(&mut work, best.1, true);
-            residual.add_to(&mut work[at..], STRIDE);
+            let (mode, block, score) = self.choose_block_mode(
+                &order,
+                (&wanted, &predictions),
+                mode_costs,
+                scale,
+                lambda,
+                context,
+            );
+            store_pixels(&mut work, at, &predictions[mode as usize]);
+            block.residual.add_to(&mut work, at);
             trial.score += score;
             if trial.score >= limit {
                 return None;
             }
-            let has_coefficients = levels != [0; 16];
+            let levels = block.levels;
+            let has_coefficients = levels.end > 0;
             *chosen_mode = mode;
-            trial.levels[i] = levels;
+            trial.levels[i] = levels.levels;
             trial.has_coefficients[i] = has_coefficients;
             (top_modes[column], left_modes[row]) = (mode, mode);
             (top[column], left[row]) = (has_coefficients, has_coefficients);
         }
         Some((modes, trial, work))
+    }
+
+    /// Tries out the most promising modes for a 4x4 block of luma, the first ones in `order`.
+    ///
+    /// Returns the best one, how it is coded then, and the score.
+    fn choose_block_mode(
+        &self,
+        order: &[(f32, BlockMode)],
+        (wanted, predictions): (&Pixels, &[Pixels; 10]),
+        mode_costs: &[f32; 10],
+        scale: &Scale,
+        lambda: f32,
+        context: BlockContext,
+    ) -> (BlockMode, QuantizedBlock, f32) {
+        let quantize = |missing: &Block, is_final: bool| {
+            let levels = self.quantize(missing, scale, lambda, context, is_final);
+            QuantizedBlock::new(levels, scale)
+        };
+        let mut best = (f32::INFINITY, BlockMode::Dc);
+        let mut best_missing = [0; 16];
+        let mut best_block = None;
+        for modes in order[..self.settings.block_modes].chunks(LANES) {
+            let mut predicted = [[0; 16]; LANES];
+            for (predicted, (_, mode)) in predicted.iter_mut().zip(modes) {
+                *predicted = predictions[*mode as usize];
+            }
+            let missing = transform_differences(&[*wanted; LANES], &predicted);
+            let quantized =
+                (!self.settings.optimize_all_levels).then(|| quantize_batch(&missing, scale));
+            for (lane, &(_, mode)) in modes.iter().enumerate() {
+                let mode_bits = mode_costs[mode as usize];
+                let (error, levels, block) = match &quantized {
+                    Some(quantized) => {
+                        let error = quantized.errors[lane];
+                        // The coefficients can only add to this.
+                        if error + lambda * mode_bits >= best.0 {
+                            continue;
+                        }
+                        (error, quantized.levels(lane, 0), None)
+                    }
+                    None => {
+                        let missing = block_of(&missing, lane);
+                        let block = quantize(&missing, false);
+                        let error = visible_error(
+                            &missing,
+                            &block.residual.coefficients,
+                            &scale.weights,
+                            0,
+                        );
+                        (error, block.levels, Some(block))
+                    }
+                };
+                let bits = mode_bits + self.costs.block(&levels, context);
+                let score = error + lambda * bits;
+                if score < best.0 {
+                    best = (score, mode);
+                    best_missing = block_of(&missing, lane);
+                    best_block = Some(block.unwrap_or_else(|| QuantizedBlock::new(levels, scale)));
+                }
+            }
+        }
+        let (mut score, mode) = best;
+        let block = match best_block {
+            Some(block) if !self.settings.improves_final_levels() => block,
+            _ => {
+                let block = quantize(&best_missing, true);
+                let bits = mode_costs[mode as usize] + self.costs.block(&block.levels, context);
+                let coefficients = &block.residual.coefficients;
+                score =
+                    visible_error(&best_missing, coefficients, &scale.weights, 0) + lambda * bits;
+                block
+            }
+        };
+        (mode, block, score)
     }
 
     /// Finds the best way to predict both chroma channels of a macroblock, and codes them.
@@ -585,18 +698,34 @@ impl<'a> Pass<'a> {
             mb_x,
             mb_y,
             steps,
-            ref weights,
-            spread,
+            visibility,
             lambda,
         } = current;
+        let scales = chroma_weights(visibility).map(|w| Scale::new(steps.chroma, w, lambda));
         let (x, y) = (mb_x * 8, mb_y * 8);
         let edges = [1, 2].map(|channel: usize| {
             let mut edges: Workspace = [0; 17 * STRIDE];
-            load_edges(&mut edges, &self.decoded[channel], x, y, 8);
+            load_edges::<8>(&mut edges, &self.decoded[channel], x, y);
             edges
         });
-        let attempt = |mode: Mode, is_final: bool| {
-            let mut work = edges;
+        let sources = [1, 2].map(|channel: usize| {
+            let plane = &self.source[channel];
+            (&plane.pixels[y * plane.stride + x..], plane.stride)
+        });
+        // The modes with their predictions, and how promising they are.
+        let predict = |&mode: &Mode| {
+            let mut score = lambda * self.costs.bits(chroma_mode_bits(mode));
+            let mut predicted = edges;
+            for (channel, work) in predicted.iter_mut().enumerate() {
+                let (source, stride) = sources[channel];
+                predict::<8>(work, mode, mb_y > 0, mb_x > 0);
+                let missing = squared_error::<8>(work, block_offset(0, 2), source, stride);
+                score += MISSING * scales[channel].weights[0] * missing;
+            }
+            (score, mode, predicted)
+        };
+        let attempt = |mode: Mode, predicted: &[Workspace; 2], missing: &Batch, is_final: bool| {
+            let mut work = *predicted;
             let (mut above, mut before) = (*top_leftovers, *left_leftovers);
             let mut trial = Trial {
                 levels: [[0; 16]; 8],
@@ -604,70 +733,63 @@ impl<'a> Pass<'a> {
                 score: lambda * self.costs.bits(chroma_mode_bits(mode)),
             };
             for (channel, work) in work.iter_mut().enumerate() {
-                let plane = &self.source[1 + channel];
-                let source = &plane.pixels[y * plane.stride + x..];
-                let weights = &weights.chroma[channel];
+                let scale = &scales[channel];
                 let (mut top, mut left) = (top.chroma[channel], left.chroma[channel]);
-                predict(work, 8, mode, mb_y > 0, mb_x > 0);
                 for i in 0..4 {
                     let (top, left) = (&mut top[i % 2], &mut left[i / 2]);
                     let context = BlockContext::new(BlockType::Chroma, *top, *left);
-                    let at = block_offset(i, 2);
-                    let from = (i / 2 * plane.stride + i % 2) * 4;
-                    let mut missing =
-                        transform_difference(&work[at..], &source[from..], plane.stride);
+                    let mut missing = block_of(missing, 4 * channel + i);
                     let above = &mut above[channel][i % 2];
                     let before = &mut before[channel][i / 2];
                     let leftover = SHARE_BELOW * *above + SHARE_RIGHT * *before;
-                    missing[0] += (spread * leftover).round() as i16;
-                    let levels =
-                        self.quantize(&missing, steps.chroma, weights, lambda, context, is_final);
-                    let residual = Residual {
-                        coefficients: dequantize(&levels, steps.chroma),
-                        has_ac: levels[1..] != [0; 15],
-                    };
+                    missing[0] += (visibility.spread * leftover).round() as i16;
+                    let levels = self.quantize(&missing, scale, lambda, context, is_final);
+                    let QuantizedBlock { levels, residual } = QuantizedBlock::new(levels, scale);
                     let leftover = f32::from(missing[0]) - f32::from(residual.coefficients[0]);
                     *above = leftover;
                     *before = leftover;
                     let bits = self.costs.block(&levels, context);
-                    trial.score +=
-                        lambda * bits + visible_error(&missing, &residual.coefficients, weights, 0);
-                    residual.add_to(&mut work[at..], STRIDE);
-                    let has_coefficients = levels != [0; 16];
+                    trial.score += lambda * bits
+                        + visible_error(&missing, &residual.coefficients, &scale.weights, 0);
+                    residual.add_to(work, block_offset(i, 2));
+                    let has_coefficients = levels.end > 0;
                     *top = has_coefficients;
                     *left = has_coefficients;
-                    trial.levels[4 * channel + i] = levels;
+                    trial.levels[4 * channel + i] = levels.levels;
                     trial.has_coefficients[4 * channel + i] = has_coefficients;
                 }
             }
             (mode, trial, work, (above, before))
         };
-        let promise = |&mode: &Mode| {
-            let mut score = lambda * self.costs.bits(chroma_mode_bits(mode));
-            for (channel, edges) in edges.iter().enumerate() {
-                let plane = &self.source[1 + channel];
-                let source = &plane.pixels[y * plane.stride + x..];
-                let mut work = *edges;
-                predict(&mut work, 8, mode, mb_y > 0, mb_x > 0);
-                let missing = squared_error(&work[block_offset(0, 2)..], source, plane.stride, 8);
-                score += MISSING * weights.chroma[channel][0] * missing;
-            }
-            (score, mode)
-        };
-        let mut order: Vec<_> = self.whole_modes().iter().map(promise).collect();
-        order.sort_by(|a, b| a.0.total_cmp(&b.0));
-        order.truncate(self.settings.chroma_modes);
-        let trials = order.iter().map(|&(_, mode)| attempt(mode, false));
-        let mut best = trials
-            .min_by(|a, b| a.1.score.total_cmp(&b.1.score))
+        let mut candidates: Vec<_> = self.whole_modes().iter().map(predict).collect();
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        candidates.truncate(self.settings.chroma_modes);
+        let trials = candidates.iter().map(|(_, mode, predicted)| {
+            // The blocks of both channels at once.
+            let blocks = std::array::from_fn(|i| {
+                let (source, stride) = sources[i / 4];
+                load_block(&source[(i % 4 / 2 * stride + i % 2) * 4..], stride)
+            });
+            let start = std::array::from_fn(|i| {
+                load_block(&predicted[i / 4][block_offset(i % 4, 2)..], STRIDE)
+            });
+            let missing = transform_differences(&blocks, &start);
+            (
+                attempt(*mode, predicted, &missing, false),
+                predicted,
+                missing,
+            )
+        });
+        let (mut best, predicted, missing) = trials
+            .min_by(|(a, ..), (b, ..)| a.1.score.total_cmp(&b.1.score))
             .unwrap();
-        if self.settings.optimize_final_levels && !self.settings.optimize_all_levels {
-            best = attempt(best.0, true);
+        if self.settings.improves_final_levels() {
+            best = attempt(best.0, predicted, &missing, true);
         }
         let (mode, trial, pixels, leftovers) = best;
         (*top_leftovers, *left_leftovers) = leftovers;
         for (channel, pixels) in pixels.iter().enumerate() {
-            store_block(pixels, &mut self.decoded[1 + channel], x, y, 8);
+            store_block::<8>(pixels, &mut self.decoded[1 + channel], x, y);
         }
         CodedChroma {
             mode,

@@ -1,16 +1,18 @@
 //! Turning luma and half-size chroma planes into RGB, with the same rounding as libwebp.
 
+use crate::pixel::{store_rgb, store_rgba};
 use crate::vp8::Plane;
 
 /// Converts a color. All the steps fit in 16 bits, which lets vector instructions do many at once.
 #[inline(always)]
-fn to_rgb(y: u8, u: u8, v: u8) -> [u8; 3] {
+fn to_rgb(y: u8, u: u8, v: u8) -> [u16; 3] {
     let scale = |x: u8, factor: u16| {
-        let x = u16::from(x) << 8;
-        ((u32::from(x) * u32::from(factor)) >> 16) as u16
+        // The same as the product divided by 256, but in two parts that fit in 16 bits.
+        let x = u16::from(x);
+        x * (factor >> 8) + ((x * (factor & 0xff)) >> 8)
     };
     // The sums are multiples of 1/64. Subtracting last keeps them from going below zero.
-    let to_byte = |sum: u16, offset: u16| (sum.saturating_sub(offset) >> 6).min(255) as u8;
+    let to_byte = |sum: u16, offset: u16| (sum.saturating_sub(offset) >> 6).min(255);
     let y = scale(y, 19077);
     [
         to_byte(y + scale(v, 26149), 14234),
@@ -20,6 +22,7 @@ fn to_rgb(y: u8, u: u8, v: u8) -> [u8; 3] {
 }
 
 /// Doubles the width of a chroma row, blended with the next closest row at a ratio of 3 to 1.
+#[inline(never)]
 fn upsample(near: &[u8], far: &[u8], out: &mut [u8]) {
     let blend = |near: u8, far: u8| ((3 * u16::from(near) + u16::from(far) + 2) >> 2) as u8;
     let last = near.len() - 1;
@@ -43,7 +46,7 @@ fn upsample(near: &[u8], far: &[u8], out: &mut [u8]) {
     }
 }
 
-/// Converts the top left `width` x `height` pixels. The last byte of an RGBA pixel is left alone.
+/// Converts the top left `width` x `height` pixels. The last byte of an RGBA pixel becomes 255.
 pub fn write_rgb(
     planes: &[Plane; 3],
     width: usize,
@@ -61,36 +64,66 @@ pub fn write_rgb(
             upsample(line(near), line(far), row);
         }
         let luma = &planes[0].pixels[y * planes[0].stride..][..width];
-        // Separate loops for the two sizes, as the compiler makes them much faster.
         if bytes_per_pixel == 3 {
-            write_row::<3>(luma, &chroma, out);
+            write_row(luma, &chroma, out, store_rgb);
         } else {
-            write_row::<4>(luma, &chroma, out);
+            write_row(luma, &chroma, out, store_rgba);
         }
     }
 }
 
-#[inline]
-fn write_row<const N: usize>(luma: &[u8], chroma: &[Vec<u8>; 2], out: &mut [u8]) {
-    const AT_ONCE: usize = 32;
-    let chroma = chroma[0].chunks(AT_ONCE).zip(chroma[1].chunks(AT_ONCE));
-    let blocks = luma.chunks(AT_ONCE).zip(chroma);
-    for ((luma, (u, v)), out) in blocks.zip(out.chunks_mut(AT_ONCE * N)) {
-        // Arrays of a fixed size, because the compiler does better with them.
-        let [y, u, v] = [luma, u, v].map(|part| {
-            let mut whole = [0; AT_ONCE];
-            whole[..part.len()].copy_from_slice(part);
-            whole
-        });
-        let (mut red, mut green, mut blue) = ([0; AT_ONCE], [0; AT_ONCE], [0; AT_ONCE]);
-        for i in 0..AT_ONCE {
-            [red[i], green[i], blue[i]] = to_rgb(y[i], u[i], v[i]);
-        }
-        let colors = red.iter().zip(&green).zip(&blue);
-        for (out, ((&r, &g), &b)) in out.chunks_exact_mut(N).zip(colors) {
-            (out[0], out[1], out[2]) = (r, g, b);
+/// How many pixels to convert at once.
+const AT_ONCE: usize = 32;
+
+fn write_row<const BYTES: usize>(
+    luma: &[u8],
+    chroma: &[Vec<u8>; 2],
+    out: &mut [u8],
+    store: impl Fn(&[u32; AT_ONCE], &mut [u8; BYTES]),
+) {
+    let [us, vs] = chroma.each_ref().map(|row| row.chunks_exact(AT_ONCE));
+    let whole = luma.chunks_exact(AT_ONCE).zip(us.zip(vs));
+    for ((y, (u, v)), out) in whole.zip(out.chunks_exact_mut(BYTES)) {
+        let [Ok(y), Ok(u), Ok(v)] = [y, u, v].map(|part| part.try_into()) else {
+            unreachable!("the parts have the size that they were split to");
+        };
+        if let Some(out) = out.first_chunk_mut() {
+            store(&convert(y, u, v), out);
         }
     }
+    let left = luma.len() % AT_ONCE;
+    if left > 0 {
+        let start = luma.len() - left;
+        let [y, u, v] = [luma, &chroma[0], &chroma[1]].map(|row| {
+            let mut padded = [0; AT_ONCE];
+            padded[..left].copy_from_slice(&row[start..]);
+            padded
+        });
+        let mut padded = [0; BYTES];
+        store(&convert(&y, &u, &v), &mut padded);
+        let out = &mut out[start * BYTES / AT_ONCE..];
+        out.copy_from_slice(&padded[..out.len()]);
+    }
+}
+
+/// Converts pixels to numbers with red in the lowest byte, then green, blue and 255.
+///
+/// Only references to arrays of a fixed size, and no inlining, because then the compiler finds
+/// good vector instructions.
+#[inline(never)]
+fn convert(y: &[u8; AT_ONCE], u: &[u8; AT_ONCE], v: &[u8; AT_ONCE]) -> [u32; AT_ONCE] {
+    let mut red_green = [0; AT_ONCE];
+    let mut blue_alpha = [0; AT_ONCE];
+    for i in 0..AT_ONCE {
+        let [red, green, blue] = to_rgb(y[i], u[i], v[i]);
+        red_green[i] = red | green << 8;
+        blue_alpha[i] = blue | 0xff00;
+    }
+    let mut pixels = [0; AT_ONCE];
+    for i in 0..AT_ONCE {
+        pixels[i] = u32::from(red_green[i]) | u32::from(blue_alpha[i]) << 16;
+    }
+    pixels
 }
 
 /// The pixels of an image, with the last ones repeated beyond the edges.
@@ -109,17 +142,55 @@ impl Source<'_> {
 
     /// Row `y` of red, green, blue and alpha.
     fn load(&self, y: usize, rows: &mut [Vec<f32>; 4]) {
-        let row_length = self.width * self.bytes_per_pixel;
+        let size = self.bytes_per_pixel;
+        let row_length = self.width * size;
         let row = &self.pixels[y.min(self.height - 1) * row_length..][..row_length];
-        for (channel, values) in rows.iter_mut().enumerate().take(self.bytes_per_pixel) {
-            let pixels = row.chunks_exact(self.bytes_per_pixel);
-            for (value, pixel) in values.iter_mut().zip(pixels) {
-                *value = pixel[channel].into();
+        let mut at = 0;
+        for part in row.chunks(LOADED_AT_ONCE * size) {
+            let mut pixels = [0; LOADED_AT_ONCE];
+            if size == 3 {
+                for (pixel, p) in pixels.iter_mut().zip(part.chunks_exact(3)) {
+                    *pixel = u32::from_le_bytes([p[0], p[1], p[2], 0]);
+                }
+            } else {
+                for (pixel, p) in pixels.iter_mut().zip(part.chunks_exact(4)) {
+                    *pixel = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                }
             }
-            let last = values[self.width - 1];
-            values[self.width..].fill(last);
+            let count = part.len() / size;
+            for (channel, row) in rows.iter_mut().enumerate().take(size) {
+                let values = channel_of(&pixels, 8 * channel as u32);
+                // The rows are as long as whole macroblocks, so there is space for a whole part.
+                row[at..at + LOADED_AT_ONCE].copy_from_slice(&values);
+            }
+            at += count;
+        }
+        for row in rows.iter_mut().take(size) {
+            let last = row[self.width - 1];
+            row[self.width..].fill(last);
         }
     }
+}
+
+const LOADED_AT_ONCE: usize = 16;
+
+/// The byte of each number that starts at this bit.
+#[inline(never)]
+fn channel_of(pixels: &[u32; LOADED_AT_ONCE], shift: u32) -> [f32; LOADED_AT_ONCE] {
+    // As signed numbers, because there are vector instructions for turning those into floats.
+    pixels.map(|p| (p >> shift & 0xff) as i32 as f32)
+}
+
+/// Rounds down a number from 0 to 256, and keeps the lowest eight bits.
+///
+/// There are no vector instructions for doing this like Rust does, but adding a large number
+/// moves the whole part to the lowest bits.
+#[inline(always)]
+fn to_byte(x: f32) -> u8 {
+    const LARGE: f32 = 8_388_608.0;
+    let nearest = (x + LARGE) - LARGE;
+    let whole = nearest - if nearest > x { 1.0 } else { 0.0 };
+    (whole + LARGE).to_bits() as u8
 }
 
 /// How much each color adds to the brightness.
@@ -184,17 +255,20 @@ fn chroma_rows(y: usize, chroma_height: usize) -> [usize; 2] {
 }
 
 /// Doubles the width of a chroma row like `upsample`, but without rounding.
-#[inline]
-fn blend(near: impl Fn(usize) -> f32, far: impl Fn(usize) -> f32, out: &mut [f32]) {
-    let last = out.len() / 2 - 1;
-    let sample = |x: usize| 0.75 * near(x) + 0.25 * far(x);
-    let mut before = sample(0);
-    let mut own = before;
-    for (x, out) in out.chunks_exact_mut(2).enumerate() {
-        let after = sample((x + 1).min(last));
-        out[0] = 0.75 * own + 0.25 * before;
-        out[1] = 0.75 * own + 0.25 * after;
-        (before, own) = (own, after);
+///
+/// `samples` is only space to work in.
+fn blend(near: &[f32], far: &[f32], samples: &mut Vec<f32>, out: &mut [f32]) {
+    // The row blended with the next closest one, with its ends repeated.
+    let blended = |(near, far): (&f32, &f32)| 0.75 * near + 0.25 * far;
+    samples.clear();
+    samples.push(0.0);
+    samples.extend(near.iter().zip(far).map(blended));
+    samples[0] = samples[1];
+    samples.push(samples[near.len()]);
+    let windows = samples.windows(3);
+    for (out, w) in out.chunks_exact_mut(2).zip(windows) {
+        out[0] = 0.75 * w[1] + 0.25 * w[0];
+        out[1] = 0.75 * w[1] + 0.25 * w[2];
     }
 }
 
@@ -202,6 +276,22 @@ fn blend(near: impl Fn(usize) -> f32, far: impl Fn(usize) -> f32, out: &mut [f32
 struct Chroma {
     planes: [Vec<f32>; 2],
     width: usize,
+}
+
+/// Rows of chroma with as many values as there are pixels.
+struct ChromaRows {
+    rows: [Vec<f32>; 2],
+    /// Space to work in.
+    samples: Vec<f32>,
+}
+
+impl ChromaRows {
+    fn new(width: usize) -> Self {
+        ChromaRows {
+            rows: [(); 2].map(|_| vec![0.0; width]),
+            samples: Vec::new(),
+        }
+    }
 }
 
 impl Chroma {
@@ -248,11 +338,11 @@ impl Chroma {
     }
 
     /// Row `y` of the chroma that the decoder will have for the pixels.
-    fn blend(&self, y: usize, rows: &mut [Vec<f32>; 2]) {
+    fn blend(&self, y: usize, to: &mut ChromaRows) {
         let [near, far] = chroma_rows(y, self.height());
-        for (row, plane) in rows.iter_mut().zip(&self.planes) {
+        for (row, plane) in to.rows.iter_mut().zip(&self.planes) {
             let [near, far] = [near, far].map(|y| &plane[y * self.width..][..self.width]);
-            blend(|x| near[x], |x| far[x], row);
+            blend(near, far, &mut to.samples, row);
         }
     }
 
@@ -263,7 +353,7 @@ impl Chroma {
         let width = self.width;
         let mut planes = self.planes.clone();
         let mut rgba = [(); 4].map(|_| vec![255.0; 2 * width]);
-        let mut chroma = [(); 2].map(|_| vec![0.0; 2 * width]);
+        let mut chroma = ChromaRows::new(2 * width);
         // For the pixels of each sample: what is missing in red and in blue compared to green, and
         // how much light a step of each color adds.
         let mut sums = vec![[[0.0; 8]; 5]; width / 8];
@@ -273,33 +363,9 @@ impl Chroma {
                 source.load(y, &mut rgba);
                 self.blend(y, &mut chroma);
                 for (at, sums) in (0..2 * width).step_by(16).zip(&mut sums) {
-                    let [red, green, blue, alpha] = rgba.each_ref().map(|row| sixteen(row, at));
-                    let [u, v] = chroma.each_ref().map(|row| sixteen(row, at));
-                    let mut terms = [[0.0; 16]; 5];
-                    for i in 0..16 {
-                        let rgb = [red[i], green[i], blue[i]];
-                        let decoded = colors(plain_luma(rgb), u[i], v[i]);
-                        let [sr, sg, sb] =
-                            [slope(decoded[0]), slope(decoded[1]), slope(decoded[2])];
-                        let mr = light(rgb[0]) - light(decoded[0]);
-                        let mg = light(rgb[1]) - light(decoded[1]);
-                        let mb = light(rgb[2]) - light(decoded[2]);
-                        // Luma will take care of the brightness.
-                        let step = (BRIGHTNESS[0] * mr + BRIGHTNESS[1] * mg + BRIGHTNESS[2] * mb)
-                            / (BRIGHTNESS[0] * sr + BRIGHTNESS[1] * sg + BRIGHTNESS[2] * sb);
-                        let missing = mg - step * sg;
-                        terms[0][i] = mr - step * sr - missing;
-                        terms[1][i] = mb - step * sb - missing;
-                        terms[2][i] = sr;
-                        terms[3][i] = sg;
-                        terms[4][i] = sb;
-                    }
-                    for (sums, terms) in sums.iter_mut().zip(&terms) {
-                        for i in 0..8 {
-                            sums[i] +=
-                                alpha[2 * i] * terms[2 * i] + alpha[2 * i + 1] * terms[2 * i + 1];
-                        }
-                    }
+                    let rgba = rgba.each_ref().map(|row| sixteen(row, at));
+                    let chroma = chroma.rows.each_ref().map(|row| sixteen(row, at));
+                    add_missing_colors(rgba, chroma, sums);
                 }
             }
             for (block, [red, blue, r, g, b]) in sums.iter().enumerate() {
@@ -325,10 +391,76 @@ impl Chroma {
 
 /// Sixteen values of a row. The compiler does better with arrays of a fixed size.
 #[inline(always)]
-fn sixteen(row: &[f32], at: usize) -> [f32; 16] {
-    let mut values = [0.0; 16];
-    values.copy_from_slice(&row[at..at + 16]);
-    values
+fn sixteen(row: &[f32], at: usize) -> &[f32; 16] {
+    row[at..].first_chunk().unwrap()
+}
+
+/// Adds up what [`Chroma::improve`] needs to know about each two pixels next to each other.
+///
+/// This and [`fit_colors`] are on their own because the compiler makes them faster then.
+#[inline(never)]
+fn add_missing_colors(
+    [red, green, blue, alpha]: [&[f32; 16]; 4],
+    [u, v]: [&[f32; 16]; 2],
+    sums: &mut [[f32; 8]; 5],
+) {
+    let mut terms = [[0.0; 16]; 5];
+    for i in 0..16 {
+        let rgb = [red[i], green[i], blue[i]];
+        let decoded = colors(plain_luma(rgb), u[i], v[i]);
+        let [sr, sg, sb] = [slope(decoded[0]), slope(decoded[1]), slope(decoded[2])];
+        let mr = light(rgb[0]) - light(decoded[0]);
+        let mg = light(rgb[1]) - light(decoded[1]);
+        let mb = light(rgb[2]) - light(decoded[2]);
+        // Luma will take care of the brightness.
+        let step = (BRIGHTNESS[0] * mr + BRIGHTNESS[1] * mg + BRIGHTNESS[2] * mb)
+            / (BRIGHTNESS[0] * sr + BRIGHTNESS[1] * sg + BRIGHTNESS[2] * sb);
+        let missing = mg - step * sg;
+        terms[0][i] = mr - step * sr - missing;
+        terms[1][i] = mb - step * sb - missing;
+        terms[2][i] = sr;
+        terms[3][i] = sg;
+        terms[4][i] = sb;
+    }
+    for (sums, terms) in sums.iter_mut().zip(&terms) {
+        for i in 0..8 {
+            sums[i] += alpha[2 * i] * terms[2 * i] + alpha[2 * i + 1] * terms[2 * i + 1];
+        }
+    }
+}
+
+/// The luma that gives pixels the brightness of their colors.
+#[inline(never)]
+fn fit_colors([red, green, blue]: [&[f32; 16]; 3], [u, v]: [&[f32; 16]; 2]) -> [u8; 16] {
+    let mut fitted = [0.0; 16];
+    for i in 0..16 {
+        let rgb = [red[i], green[i], blue[i]];
+        let once = fit_luma(rgb, plain_luma(rgb), u[i], v[i]);
+        fitted[i] = fit_luma(rgb, once, u[i], v[i]);
+    }
+    round(&fitted)
+}
+
+/// The luma that gives pixels the same brightness with other chroma.
+#[inline(never)]
+fn refit_luma(
+    luma: &[u8; 16],
+    [u, v]: [&[f32; 16]; 2],
+    [new_u, new_v]: [&[f32; 16]; 2],
+) -> [u8; 16] {
+    let mut fitted = [0.0; 16];
+    for i in 0..16 {
+        let luma = f32::from(luma[i]);
+        let rgb = colors(luma, u[i], v[i]);
+        fitted[i] = fit_luma(rgb, luma, new_u[i], new_v[i]);
+    }
+    round(&fitted)
+}
+
+/// Rounds numbers from 0 to 255 to the closest whole ones.
+#[inline(never)]
+fn round(values: &[f32; 16]) -> [u8; 16] {
+    values.map(|value| to_byte(value + 0.5))
 }
 
 /// Turns the pixels of an image into planes, repeating the last ones up to whole macroblocks.
@@ -353,7 +485,7 @@ pub fn from_rgb(pixels: &[u8], width: usize, height: usize, bytes_per_pixel: usi
         }
     }
     let [u, v] = chroma.planes.each_mut().map(|plane| {
-        let pixels: Vec<u8> = plane.iter().map(|c| (c + 128.5) as u8).collect();
+        let pixels: Vec<u8> = plane.iter().map(|c| to_byte(c + 128.5)).collect();
         for (value, &pixel) in plane.iter_mut().zip(&pixels) {
             *value = f32::from(pixel) - 128.0;
         }
@@ -362,20 +494,14 @@ pub fn from_rgb(pixels: &[u8], width: usize, height: usize, bytes_per_pixel: usi
 
     let mut luma = Vec::with_capacity(4 * w * h);
     let mut rgba = [(); 4].map(|_| vec![255.0; 2 * w]);
-    let mut rows = [(); 2].map(|_| vec![0.0; 2 * w]);
+    let mut rows = ChromaRows::new(2 * w);
     for y in 0..2 * h {
         source.load(y, &mut rgba);
         chroma.blend(y, &mut rows);
         for at in (0..2 * w).step_by(16) {
             let [red, green, blue, _] = rgba.each_ref().map(|row| sixteen(row, at));
-            let [u, v] = rows.each_ref().map(|row| sixteen(row, at));
-            let mut fitted = [0.0; 16];
-            for i in 0..16 {
-                let rgb = [red[i], green[i], blue[i]];
-                let once = fit_luma(rgb, plain_luma(rgb), u[i], v[i]);
-                fitted[i] = fit_luma(rgb, once, u[i], v[i]);
-            }
-            luma.extend(fitted.map(|value| (value + 0.5) as u8));
+            let chroma = rows.rows.each_ref().map(|row| sixteen(row, at));
+            luma.extend_from_slice(&fit_colors([red, green, blue], chroma));
         }
     }
     let luma = Plane {
@@ -401,22 +527,18 @@ pub fn from_rgb(pixels: &[u8], width: usize, height: usize, bytes_per_pixel: usi
 pub fn compensate_luma(source: &[Plane; 3], decoded: &[Plane; 3]) -> Plane {
     let stride = source[0].stride;
     let [wanted, got] = [source, decoded].map(|planes| Chroma::load(&planes[1..]));
-    let mut rows = [(); 2].map(|_| [(); 2].map(|_| vec![0.0; stride]));
+    let mut rows = [(); 2].map(|_| ChromaRows::new(stride));
     let mut pixels = Vec::with_capacity(source[0].pixels.len());
     for (y, luma) in source[0].pixels.chunks_exact(stride).enumerate() {
         wanted.blend(y, &mut rows[0]);
         got.blend(y, &mut rows[1]);
-        for (at, luma) in (0..stride).step_by(16).zip(luma.chunks_exact(16)) {
-            let [[u, v], [new_u, new_v]] = rows
+        for at in (0..stride).step_by(16) {
+            let [old, new] = rows
                 .each_ref()
-                .map(|rows| rows.each_ref().map(|row| sixteen(row, at)));
-            let mut fitted = [0; 16];
-            for i in 0..16 {
-                let luma = f32::from(luma[i]);
-                let rgb = colors(luma, u[i], v[i]);
-                fitted[i] = (fit_luma(rgb, luma, new_u[i], new_v[i]) + 0.5) as u8;
+                .map(|chroma| chroma.rows.each_ref().map(|row| sixteen(row, at)));
+            if let Some(luma) = luma[at..].first_chunk() {
+                pixels.extend_from_slice(&refit_luma(luma, old, new));
             }
-            pixels.extend(fitted);
         }
     }
     Plane { pixels, stride }

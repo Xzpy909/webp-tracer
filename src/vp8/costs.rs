@@ -176,22 +176,56 @@ pub fn visit_bits(levels: &Block, block: BlockContext, mut f: impl FnMut(TokenBi
     }
 }
 
-/// The cost of coefficients in one band after one kind of coefficient, in bits.
+/// The cost of coefficients in one place after one kind of coefficient, in bits.
 #[derive(Clone, Copy, Default)]
 struct ContextCosts {
     end: f32,
-    no_end: f32,
+    /// By kind of token, with the bit that says that the block goes on.
     tokens: [f32; 11],
+    /// The same after a zero, where that bit is not there.
+    tokens_after_zero: [f32; 11],
+}
+
+/// What a level costs in some place, by the context there.
+pub struct PlaceCosts<'a>(&'a [ContextCosts; 3]);
+
+impl PlaceCosts<'_> {
+    /// The cost of ending the block before this place, when the coefficient before was not zero.
+    #[inline(always)]
+    pub fn end(&self, context: usize) -> f32 {
+        self.0[context].end
+    }
+
+    /// The cost of this token without its extra bits, in all three contexts.
+    ///
+    /// Except for the first coefficient of a block, the first context is always after a zero.
+    #[inline(always)]
+    pub fn token(&self, token: usize, is_first: bool) -> [f32; 3] {
+        let [zero, one, more] = self.0;
+        let after_zero = if is_first {
+            &zero.tokens
+        } else {
+            &zero.tokens_after_zero
+        };
+        [after_zero[token], one.tokens[token], more.tokens[token]]
+    }
+}
+
+/// The token for a level, and the cost of its extra bits and its sign.
+#[derive(Clone, Copy, Default)]
+pub struct LevelToken {
+    pub token: usize,
+    pub extra: f32,
 }
 
 /// The costs of everything that has a fixed table of probabilities during a pass.
 pub struct Costs {
     /// The cost of a zero, by its probability.
     zero_bits: [f32; 257],
-    /// By block type, place in the block and context.
-    coefficients: Box<[[[ContextCosts; 3]; 16]; 4]>,
-    /// The sign and the extra bits of each size.
-    extra: Vec<f32>,
+    /// By block type, place in the block and context. It costs nothing to end after the last one.
+    coefficients: Box<[[[ContextCosts; 3]; 17]; 4]>,
+    /// By size.
+    levels: Box<[LevelToken; MAX_LEVEL as usize + 1]>,
     /// By the mode above, the mode to the left and the mode itself.
     block_modes: Box<[[[f32; 10]; 10]; 10]>,
 }
@@ -211,30 +245,35 @@ impl Costs {
                 .map(|&(node, bit)| bit_cost(bit, probabilities[node]))
                 .sum()
         };
-        let mut coefficients = Box::new([[[ContextCosts::default(); 3]; 16]; 4]);
+        let mut coefficients = Box::new([[[ContextCosts::default(); 3]; 17]; 4]);
         for (places, bands) in coefficients.iter_mut().zip(probabilities) {
             for (contexts, band) in places.iter_mut().zip(BANDS) {
                 for (costs, p) in contexts.iter_mut().zip(&bands[band]) {
+                    let tokens = TOKEN_PATHS.map(|path| path_cost(path, p));
                     *costs = ContextCosts {
                         end: bit_cost(false, p[0]),
-                        no_end: bit_cost(true, p[0]),
-                        tokens: TOKEN_PATHS.map(|path| path_cost(path, p)),
+                        tokens: tokens.map(|cost| bit_cost(true, p[0]) + cost),
+                        tokens_after_zero: tokens,
                     };
                 }
             }
         }
-        let extra = (0..=MAX_LEVEL)
-            .map(|size| {
-                let (smallest, extra) = TOKENS[token_for(size)];
-                let bits: f32 = (0..extra.len())
-                    .map(|i| {
-                        let bit = (size - smallest) >> (extra.len() - 1 - i) & 1 != 0;
-                        bit_cost(bit, extra[i])
-                    })
-                    .sum();
-                bits + if size > 0 { 1.0 } else { 0.0 }
-            })
-            .collect();
+        let mut levels = Box::new([LevelToken::default(); MAX_LEVEL as usize + 1]);
+        for (size, level) in (0..).zip(levels.iter_mut()) {
+            let token = token_for(size);
+            let (smallest, extra) = TOKENS[token];
+            let bits: f32 = (0..extra.len())
+                .map(|i| {
+                    let bit = (size - smallest) >> (extra.len() - 1 - i) & 1 != 0;
+                    bit_cost(bit, extra[i])
+                })
+                .sum();
+            let sign = if size > 0 { 1.0 } else { 0.0 };
+            *level = LevelToken {
+                token,
+                extra: bits + sign,
+            };
+        }
         let mut block_modes = Box::new([[[0.0; 10]; 10]; 10]);
         for (above, probabilities) in block_modes.iter_mut().zip(&BLOCK_MODES) {
             for (left, probabilities) in above.iter_mut().zip(probabilities) {
@@ -244,7 +283,7 @@ impl Costs {
         Costs {
             zero_bits,
             coefficients,
-            extra,
+            levels,
             block_modes,
         }
     }
@@ -261,55 +300,56 @@ impl Costs {
         &self.block_modes[above as usize][left as usize]
     }
 
-    /// The cost of ending a block before number `at`, when the coefficient before was not zero.
-    #[inline]
-    pub fn end(&self, block_type: BlockType, at: usize, context: usize) -> f32 {
-        if at == 16 {
-            return 0.0;
-        }
-        self.coefficients[block_type as usize][at][context].end
+    /// The costs in one place of a block, which is 16 after the last one.
+    #[inline(always)]
+    pub fn place(&self, block_type: BlockType, at: usize) -> PlaceCosts<'_> {
+        PlaceCosts(&self.coefficients[block_type as usize][at])
     }
 
-    /// The cost of a coefficient of this size at number `at`.
-    #[inline]
-    pub fn level(
-        &self,
-        block_type: BlockType,
-        at: usize,
-        context: usize,
-        after_zero: bool,
-        size: i32,
-    ) -> f32 {
-        let costs = &self.coefficients[block_type as usize][at][context];
-        let go_on = if after_zero { 0.0 } else { costs.no_end };
-        go_on + costs.tokens[token_for(size)] + self.extra[size as usize]
+    /// The token for a level of this size, up to [`MAX_LEVEL`].
+    #[inline(always)]
+    pub fn level(&self, size: usize) -> LevelToken {
+        self.levels[size & MAX_LEVEL as usize]
     }
 
     /// The cost of a whole block.
-    pub fn block(&self, levels: &Block, block: BlockContext) -> f32 {
-        let first = block.first();
-        let end = levels
-            .iter()
-            .rposition(|&l| l != 0)
-            .map_or(first, |i| i + 1);
-        let mut context = usize::from(block.filled_neighbours);
-        let mut after_zero = false;
+    pub fn block(&self, block: &Levels, context: BlockContext) -> f32 {
+        let places = &self.coefficients[context.block_type as usize];
+        let first = context.first();
+        let mut costs = &places[first][usize::from(context.filled_neighbours)];
+        let mut tokens = &costs.tokens;
         let mut cost = 0.0;
-        for (at, &level) in levels.iter().enumerate().take(end).skip(first) {
-            let size = i32::from(level).abs();
-            cost += self.level(block.block_type, at, context, after_zero, size);
-            context = context_after(size);
-            after_zero = size == 0;
+        for at in first..block.end.min(16) {
+            let size = usize::from(block.levels[at].unsigned_abs());
+            let level = self.level(size);
+            cost += tokens[level.token] + level.extra;
+            costs = &places[at + 1][size.min(2)];
+            tokens = if size == 0 {
+                &costs.tokens_after_zero
+            } else {
+                &costs.tokens
+            };
         }
-        cost + self.end(block.block_type, end, context)
+        cost + costs.end
     }
 }
 
-/// Turns levels in the order of the file back into coefficients.
-pub fn dequantize(levels: &Block, steps: [i32; 2]) -> Block {
+/// The levels of a block, in the order of the file.
+#[derive(Clone, Copy)]
+pub struct Levels {
+    pub levels: Block,
+    /// The number after the last level that is not zero, or that of the first one in the file if
+    /// all of them are.
+    pub end: usize,
+}
+
+/// Turns levels back into coefficients.
+#[inline]
+pub fn dequantize(levels: &Levels, steps: [i32; 2]) -> Block {
     let mut coefficients = [0; 16];
-    for (at, (&level, place)) in levels.iter().zip(ZIGZAG).enumerate() {
-        coefficients[place] = (i32::from(level) * steps[usize::from(at > 0)]) as i16;
+    for at in 0..levels.end.min(16) {
+        let step = steps[usize::from(at > 0)];
+        coefficients[ZIGZAG[at]] = (i32::from(levels.levels[at]) * step) as i16;
     }
     coefficients
 }

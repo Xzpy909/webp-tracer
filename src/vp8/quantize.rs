@@ -1,129 +1,120 @@
 //! Rounding coefficients to levels, the multiples of a step that the file stores.
 
-use super::costs::{context_after, BlockContext, Costs, MAX_LEVEL};
+use super::costs::{BlockContext, Costs, Levels, MAX_LEVEL};
 use super::dct::Block;
+use super::lanes::{in_file_order, quantize_block, Scale};
 use super::ZIGZAG;
 
 /// Rounds each coefficient on its own, or drops it if that hardly shows.
 ///
-/// `weights` say how much a squared error in each coefficient counts, and `lambda` how much a bit.
-pub fn quantize_simply(
-    coefficients: &Block,
-    steps: [i32; 2],
-    weights: &[f32; 16],
-    lambda: f32,
-    first: usize,
-) -> Block {
-    // About as many bits as it takes to write a coefficient that is not zero.
-    let price = 3.0 * lambda;
-    let mut levels = [0; 16];
-    for at in first..16 {
-        let step = steps[usize::from(at > 0)];
-        let coefficient = i32::from(coefficients[ZIGZAG[at]]);
-        let size = coefficient.abs();
-        // How much smaller the squared error gets.
-        let gain = step * (2 * size - step);
-        if weights[ZIGZAG[at]] * gain as f32 > price {
-            let level = (size + step / 2) / step;
-            levels[at] = (level.min(MAX_LEVEL) * coefficient.signum()) as i16;
-        }
-    }
-    levels
+/// `first` is the number of the first coefficient that the block has in the file.
+pub fn quantize_simply(coefficients: &Block, scale: &Scale, first: usize) -> Levels {
+    in_file_order(&quantize_block(coefficients, scale), first)
 }
 
 /// Finds the levels with the best balance between errors and bits.
 ///
-/// `weights` say how much a squared error in each coefficient counts, and `lambda` how much a bit.
+/// `lambda` says how much a bit counts.
 pub fn quantize_best(
     coefficients: &Block,
-    steps: [i32; 2],
-    weights: &[f32; 16],
+    scale: &Scale,
     costs: &Costs,
     lambda: f32,
     block: BlockContext,
-) -> Block {
+) -> Levels {
+    let Scale { steps, weights, .. } = scale;
     let first = block.first();
     let context = usize::from(block.filled_neighbours);
-    /// The best way so far to code the coefficients up to some place, for one context there.
-    #[derive(Clone, Copy)]
-    struct State {
-        score: f32,
-        after_zero: bool,
-    }
-    const UNREACHED: State = State {
-        score: f32::INFINITY,
-        after_zero: false,
+    let mut best = Levels {
+        levels: [0; 16],
+        end: first,
     };
-    let mut states = [UNREACHED; 3];
-    states[context].score = 0.0;
-    // For each place and context after it: the level there and the context before it.
-    let mut steps_back = [[(0i16, 0u8); 3]; 16];
-    // Scores are relative to a block of zeros, so coefficients after the end count nothing.
-    let mut best_end = (
-        lambda * costs.end(block.block_type, first, context),
-        first,
-        0,
-    );
     // Going up from far below the middle between two levels is never worth it.
     let may_go_up = |rest: i32, step: i32| 3 * rest > step;
     let last = (first..16).rfind(|&at| {
         let size = i32::from(coefficients[ZIGZAG[at]]).abs();
         may_go_up(size, steps[usize::from(at > 0)])
     });
+    let Some(last) = last else {
+        return best;
+    };
 
-    for at in first..last.map_or(first, |last| last + 1) {
+    // The score of the best way so far to code the coefficients up to some place, for each context
+    // there. Scores are relative to a block of zeros, so coefficients after the end count nothing.
+    let mut scores = [f32::INFINITY; 3];
+    scores[context] = 0.0;
+    // For each place and context after it: the size of the level there and the context before it.
+    let mut steps_back = [[(0u16, 0u8); 3]; 16];
+    let mut place = costs.place(block.block_type, first);
+    let mut best_score = lambda * place.end(context);
+    let mut best_context = 0;
+    for at in first..=last {
         let step = steps[usize::from(at > 0)];
-        let coefficient = i32::from(coefficients[ZIGZAG[at]]);
-        let size = coefficient.abs();
-        let lower = (size / step).min(MAX_LEVEL);
-        let upper = (lower + 1).min(MAX_LEVEL);
+        let size = i32::from(coefficients[ZIGZAG[at]]).abs();
+        let weight = weights[ZIGZAG[at]];
+        let error_of_zero = (size * size) as f32;
+        // The best score with this level, and the context before it.
+        let try_level = |level: i32| {
+            let error = (size - level * step) as f32;
+            let change = weight * (error * error - error_of_zero);
+            let token = costs.level(level as usize);
+            let bits = place.token(token.token, at == first);
+            let mut best = (f32::INFINITY, 0);
+            for context in 0..3 {
+                let bits = bits[context] + token.extra;
+                let score = scores[context] + change + lambda * bits;
+                if score < best.0 {
+                    best = (score, context as u8);
+                }
+            }
+            best
+        };
+        let mut next = [f32::INFINITY; 3];
+        let (score, before) = try_level(0);
+        next[0] = score;
+        steps_back[at][0] = (0, before);
+
+        let lower = if size < step {
+            0
+        } else {
+            (size / step).min(MAX_LEVEL)
+        };
         let highest = if may_go_up(size - lower * step, step) {
-            upper
+            (lower + 1).min(MAX_LEVEL)
         } else {
             lower
         };
-        let mut next = [UNREACHED; 3];
-        let mut try_level = |level: i32| {
-            let error = (size - level * step) as f32;
-            let change = weights[ZIGZAG[at]] * (error * error - (size * size) as f32);
-            let context_after = context_after(level);
-            for (context, state) in states.iter().enumerate() {
-                if state.score == f32::INFINITY {
-                    continue;
-                }
-                let bits = costs.level(block.block_type, at, context, state.after_zero, level);
-                let score = state.score + change + lambda * bits;
-                if score < next[context_after].score {
-                    next[context_after] = State {
-                        score,
-                        after_zero: level == 0,
-                    };
-                    let level = (level * coefficient.signum()) as i16;
-                    steps_back[at][context_after] = (level, context as u8);
-                }
-            }
-        };
-        try_level(0);
         for level in lower.max(1)..=highest {
-            try_level(level);
+            let (score, before) = try_level(level);
+            let context = level.min(2) as usize;
+            if score < next[context] {
+                next[context] = score;
+                steps_back[at][context] = (level as u16, before);
+            }
         }
-        states = next;
-        for (context, state) in states.iter().enumerate().skip(1) {
-            let score = state.score + lambda * costs.end(block.block_type, at + 1, context);
-            if score < best_end.0 {
-                best_end = (score, at + 1, context);
+
+        scores = next;
+        place = costs.place(block.block_type, at + 1);
+        for (context, score) in scores.iter().enumerate().skip(1) {
+            let score = score + lambda * place.end(context);
+            if score < best_score {
+                (best_score, best_context) = (score, context);
+                best.end = at + 1;
             }
         }
     }
 
-    let mut levels = [0; 16];
-    let (_, end, mut context) = best_end;
-    for at in (first..end).rev() {
-        let (level, before) = steps_back[at][context];
-        levels[at] = level;
-        context = before.into();
+    for at in (first..best.end).rev() {
+        let (size, before) = steps_back[at][best_context];
+        let is_negative = coefficients[ZIGZAG[at]] < 0;
+        best.levels[at] = if is_negative {
+            -(size as i16)
+        } else {
+            size as i16
+        };
+        best_context = before.into();
     }
-    levels
+    best
 }
 
 #[cfg(test)]
@@ -138,15 +129,15 @@ mod tests {
     fn check(lambda: f32, is_expected: impl Fn(i32, i32, i32) -> bool) {
         let costs = Costs::new(&DEFAULT_COEFFICIENTS);
         let block = BlockContext::new(BlockType::Luma, false, false);
-        let weights = [1.0; 16];
+        let scale = Scale::new(STEPS, [1.0; 16], lambda);
         for i in 0..500 {
             let coefficients: Block =
                 std::array::from_fn(|place| ((i * 7919 + place * 104_729) % 401) as i16 - 200);
             for levels in [
-                quantize_simply(&coefficients, STEPS, &weights, lambda, 0),
-                quantize_best(&coefficients, STEPS, &weights, &costs, lambda, block),
+                quantize_simply(&coefficients, &scale, 0),
+                quantize_best(&coefficients, &scale, &costs, lambda, block),
             ] {
-                for (at, level) in levels.into_iter().enumerate() {
+                for (at, level) in levels.levels.into_iter().enumerate() {
                     let step = STEPS[usize::from(at > 0)];
                     let coefficient = coefficients[ZIGZAG[at]].into();
                     let what = format!("{coefficient} became {level} steps of {step}");

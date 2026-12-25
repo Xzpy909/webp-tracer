@@ -261,49 +261,44 @@ fn quantizer_for(step: f32) -> i32 {
     (if step < middle { finer } else { coarser }) as i32
 }
 
-/// How much a squared error in each coefficient counts.
-pub struct Weights {
-    /// For each 4x4 block.
-    pub luma: [[f32; 16]; 16],
-    /// For the first coefficients of the luma blocks, after a transform of their own.
-    pub luma_dc: [f32; 16],
-    /// For U and V.
-    pub chroma: [[f32; 16]; 2],
+/// How much a squared error in each coefficient of the luma counts: for each 4x4 block, and for
+/// the first coefficients of the blocks, after a transform of their own.
+pub fn luma_weights(visibility: &Visibility) -> ([[f32; 16]; 16], [f32; 16]) {
+    /// How well the patterns can be seen, compared to a flat block.
+    const PATTERNS: [f32; 8] = [1.00, 0.85, 0.70, 0.54, 0.42, 0.20, 0.18, 0.16];
+    /// Which of them each coefficient has.
+    const PLACES: [usize; 16] = [
+        0, 1, 3, 6, //
+        1, 2, 4, 6, //
+        3, 4, 5, 7, //
+        6, 6, 7, 6,
+    ];
+    // Busy areas hide coarse patterns more than fine ones, so the weights are more even there.
+    let power = 1.6 - 0.7 * (visibility.threshold / 1.5).ln();
+    let patterns = PATTERNS.map(|s| s.powf(power));
+    let luma = PLACES.map(|place| patterns[place]);
+    // An error in a coefficient is twice the one in the pixels.
+    let scale = 1.0 / (luma[0] + luma[1] + luma[4] + luma[5]);
+    let blocks = visibility.blocks;
+    (
+        blocks.map(|block| luma.map(|weight| weight * scale * block)),
+        [1.25 / 4.0 * luma[0] * scale; 16],
+    )
 }
 
-impl Weights {
-    pub fn new(visibility: &Visibility) -> Self {
-        /// How well the pattern of each coefficient can be seen, compared to a flat block.
-        const LUMA: [f32; 16] = [
-            1.00, 0.85, 0.54, 0.18, //
-            0.85, 0.70, 0.42, 0.18, //
-            0.54, 0.42, 0.20, 0.16, //
-            0.18, 0.18, 0.16, 0.18,
-        ];
-        /// The same for chroma, already as weights for squared errors.
-        const CHROMA: [f32; 16] = [
-            0.37, 0.30, 0.18, 0.12, //
-            0.29, 0.24, 0.18, 0.11, //
-            0.18, 0.18, 0.14, 0.08, //
-            0.12, 0.11, 0.08, 0.03,
-        ];
-        // Busy areas hide coarse patterns more than fine ones, so the weights are more even there.
-        let power = 1.6 - 0.7 * (visibility.threshold / 1.5).ln();
-        let luma = LUMA.map(|s| s.powf(power));
-        // An error in a coefficient is twice the one in the pixels.
-        let scale = 1.0 / (luma[0] + luma[1] + luma[4] + luma[5]);
-        let [u, v] = visibility.chroma;
-        let mut chroma = CHROMA;
-        // The first coefficient is the average color.
-        chroma[0] *= 1.0 + 1.3 * visibility.tint;
-        Weights {
-            luma: visibility
-                .blocks
-                .map(|block| luma.map(|weight| weight * scale * block)),
-            luma_dc: [1.25 / 4.0 * luma[0] * scale; 16],
-            chroma: [u, 0.85 * v].map(|channel| chroma.map(|weight| weight * channel)),
-        }
-    }
+/// How much a squared error in each coefficient of U and V counts.
+pub fn chroma_weights(visibility: &Visibility) -> [[f32; 16]; 2] {
+    const PATTERNS: [f32; 16] = [
+        0.37, 0.30, 0.18, 0.12, //
+        0.29, 0.24, 0.18, 0.11, //
+        0.18, 0.18, 0.14, 0.08, //
+        0.12, 0.11, 0.08, 0.03,
+    ];
+    let [u, v] = visibility.chroma;
+    let mut chroma = PATTERNS;
+    // The first coefficient is the average color.
+    chroma[0] *= 1.0 + 1.3 * visibility.tint;
+    [u, 0.85 * v].map(|channel| chroma.map(|weight| weight * channel))
 }
 
 #[cfg(test)]

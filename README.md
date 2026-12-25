@@ -60,35 +60,32 @@ cargo run --release --example webp2ppm -- output.webp output.ppm
 
 ## Lossless files compared with libwebp
 
-Total for 13 images: photos, gray photos, a logo, a scanned text, a 1600x1200
-screenshot and a 1600x2300 gray page. Measured on one 4-core cloud machine against
-`cwebp` 1.3.2 with `-lossless -exact`. Both encoders used one thread. Memory is the most that
-each program took for the gray page.
+Total for 13 images: photos, drawings, comic pages, a logo, screenshots and a 1600x2272 gray page.
+Measured on one 4-core cloud machine against `cwebp` 1.3.2 with `-lossless -exact`. Both encoders
+used one thread. Memory is the most that each program took for the gray page.
 
 | Encoder | Size | Time | Memory |
 |---|---:|---:|---:|
-| webp-tracer `Fast` | 4,361,314 | 2.6 s | 73 MB |
-| webp-tracer `Default` | 4,198,288 | 5.5 s | 73 MB |
-| webp-tracer `Best` | 4,090,928 | 29.9 s | 88 MB |
-| cwebp `-q 25 -m 1` | 4,485,464 | 1.3 s | 86 MB |
-| cwebp `-q 75 -m 4` | 4,214,286 | 2.7 s | 85 MB |
-| cwebp `-q 100 -m 6` | 4,120,244 | 61.4 s | 96 MB |
+| webp-tracer `Fast` | 5,041,786 | 2.7 s | 59 MB |
+| webp-tracer `Default` | 4,876,708 | 6.3 s | 68 MB |
+| webp-tracer `Best` | 4,775,310 | 32.8 s | 82 MB |
+| cwebp `-q 25 -m 1` | 5,124,518 | 1.5 s | 93 MB |
+| cwebp `-q 75 -m 4` | 4,868,384 | 3.2 s | 92 MB |
+| cwebp `-q 100 -m 6` | 4,788,608 | 80.8 s | 114 MB |
 
-Results differ between images. The scanned text is 4% larger with `Best` than with `cwebp -m 6`,
-and the largest photo is 3% smaller.
+Results differ between images.
 
 With `Fast` and `Default`, `encode` needs less than 20 bytes of memory per pixel for images of half
 a megapixel or more, and about 13 for most large ones. The pixels that you pass in come on top.
 
 Decoding the same 13 images, summed over the files from `cwebp -m 4`, `cwebp -m 6` and
-webp-tracer `Default`, took 0.36 s. `dwebp` 1.3.2 took 0.29 s for its decoding step.
+webp-tracer `Default`, took 0.30 s. libwebp took 0.31 s.
 
 ## Lossy files compared with libwebp
 
 ### Decoding
 
-Decoding 11 images (photos, a scan, a logo, a screenshot and a gray page) at qualities 75 and 90
-took 0.31 s in total. `dwebp` 1.3.2 took 0.24 s for its decoding step.
+Decoding the same 13 images at qualities 75 and 90 took 0.46 s in total. libwebp took 0.40 s.
 
 ### Encoding
 
@@ -103,9 +100,9 @@ SSIMULACRA2 estimate how much of the difference people see. PSNR only measures t
 
 | Encoder | Size at equal CVVDP | at equal SSIMULACRA2 | at equal PSNR | Time |
 |---|---:|---:|---:|---:|
-| webp-tracer `Fast` | -19% | -13% | +15% | 1.4x |
-| webp-tracer `Default` | -23% | -15% | +9% | 3.6x |
-| webp-tracer `Best` | -23% | -16% | +8% | 9x |
+| webp-tracer `Fast` | -19% | -13% | +15% | 1.2x |
+| webp-tracer `Default` | -23% | -15% | +9% | 2.4x |
+| webp-tracer `Best` | -23% | -16% | +8% | 6.5x |
 | cwebp `-m 4` | 0 | 0 | 0 | 1x |
 | cwebp `-m 4 -sharp_yuv` | -3% | -5% | -4% | 1.6x |
 | cwebp `-m 6 -sharp_yuv` | -7% | -8% | -6% | 2.7x |
