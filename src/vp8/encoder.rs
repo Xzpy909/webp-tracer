@@ -34,6 +34,11 @@ const SHARPNESS: u8 = 3;
 /// An error that stays counts as 1.
 const MISSING: f32 = 0.8;
 
+/// How the rounding error in the average of a chroma block is shared between the next ones: the
+/// block below and the one to the right.
+const SHARE_BELOW: f32 = 7.0 / 15.0;
+const SHARE_RIGHT: f32 = 8.0 / 15.0;
+
 /// What each [`Effort`] stands for.
 #[derive(Clone, Copy)]
 struct Settings {
@@ -125,6 +130,12 @@ struct CodedMacroblock {
     /// How many of the coded blocks belong to it. Zero if all of its levels are zero.
     blocks: usize,
 }
+
+/// What rounding took away from the averages of the chroma blocks along an edge, for U and V.
+///
+/// The next blocks make up for it. Without that, a tint weaker than one step would be lost, as all
+/// blocks round it the same way.
+type Leftovers = [[f32; 2]; 2];
 
 /// The coded chroma of a macroblock.
 struct CodedChroma {
@@ -220,6 +231,8 @@ struct Current<'a> {
     mb_y: usize,
     steps: &'a Steps,
     weights: Weights,
+    /// How much of the rounding errors in the tint around it to make up for.
+    spread: f32,
     /// How visible an error has to be to spend a bit on it.
     lambda: f32,
 }
@@ -259,6 +272,7 @@ impl<'a> Pass<'a> {
             mb_y,
             steps: &self.plan.steps[usize::from(self.plan.segments.map[index])],
             weights: Weights::new(&self.plan.visibility[index]),
+            spread: self.plan.visibility[index].spread,
             // Found by trying values, like the other numbers here.
             lambda: 0.0126 * step * step,
         }
@@ -271,9 +285,9 @@ impl<'a> Pass<'a> {
 
     fn code_chroma(&mut self) -> Vec<CodedChroma> {
         let mut coded = Vec::with_capacity(self.mbs_wide * self.mbs_high);
-        let mut top = vec![Neighbours::default(); self.mbs_wide];
+        let mut top = vec![(Neighbours::default(), Leftovers::default()); self.mbs_wide];
         for mb_y in 0..self.mbs_high {
-            let mut left = Neighbours::default();
+            let mut left = Default::default();
             for (mb_x, top) in top.iter_mut().enumerate() {
                 let current = self.enter(mb_x, mb_y);
                 coded.push(self.code_chroma_blocks(&current, top, &mut left));
@@ -564,14 +578,15 @@ impl<'a> Pass<'a> {
     fn code_chroma_blocks(
         &mut self,
         current: &Current,
-        top: &mut Neighbours,
-        left: &mut Neighbours,
+        (top, top_leftovers): &mut (Neighbours, Leftovers),
+        (left, left_leftovers): &mut (Neighbours, Leftovers),
     ) -> CodedChroma {
         let &Current {
             mb_x,
             mb_y,
             steps,
             ref weights,
+            spread,
             lambda,
         } = current;
         let (x, y) = (mb_x * 8, mb_y * 8);
@@ -582,6 +597,7 @@ impl<'a> Pass<'a> {
         });
         let attempt = |mode: Mode, is_final: bool| {
             let mut work = edges;
+            let (mut above, mut before) = (*top_leftovers, *left_leftovers);
             let mut trial = Trial {
                 levels: [[0; 16]; 8],
                 has_coefficients: [false; 8],
@@ -598,13 +614,21 @@ impl<'a> Pass<'a> {
                     let context = BlockContext::new(BlockType::Chroma, *top, *left);
                     let at = block_offset(i, 2);
                     let from = (i / 2 * plane.stride + i % 2) * 4;
-                    let missing = transform_difference(&work[at..], &source[from..], plane.stride);
+                    let mut missing =
+                        transform_difference(&work[at..], &source[from..], plane.stride);
+                    let above = &mut above[channel][i % 2];
+                    let before = &mut before[channel][i / 2];
+                    let leftover = SHARE_BELOW * *above + SHARE_RIGHT * *before;
+                    missing[0] += (spread * leftover).round() as i16;
                     let levels =
                         self.quantize(&missing, steps.chroma, weights, lambda, context, is_final);
                     let residual = Residual {
                         coefficients: dequantize(&levels, steps.chroma),
                         has_ac: levels[1..] != [0; 15],
                     };
+                    let leftover = f32::from(missing[0]) - f32::from(residual.coefficients[0]);
+                    *above = leftover;
+                    *before = leftover;
                     let bits = self.costs.block(&levels, context);
                     trial.score +=
                         lambda * bits + visible_error(&missing, &residual.coefficients, weights, 0);
@@ -616,7 +640,7 @@ impl<'a> Pass<'a> {
                     trial.has_coefficients[4 * channel + i] = has_coefficients;
                 }
             }
-            (mode, trial, work)
+            (mode, trial, work, (above, before))
         };
         let promise = |&mode: &Mode| {
             let mut score = lambda * self.costs.bits(chroma_mode_bits(mode));
@@ -640,7 +664,8 @@ impl<'a> Pass<'a> {
         if self.settings.optimize_final_levels && !self.settings.optimize_all_levels {
             best = attempt(best.0, true);
         }
-        let (mode, trial, pixels) = best;
+        let (mode, trial, pixels, leftovers) = best;
+        (*top_leftovers, *left_leftovers) = leftovers;
         for (channel, pixels) in pixels.iter().enumerate() {
             store_block(pixels, &mut self.decoded[1 + channel], x, y, 8);
         }
