@@ -14,6 +14,10 @@ pub struct Visibility {
     pub blocks: [f32; 16],
     /// How much a squared error in U and in V counts, compared to luma.
     pub chroma: [f32; 2],
+    /// How much it matters to keep the exact tint, from 0 to 1.
+    pub tint: f32,
+    /// How much of the rounding errors in the tint around it to make up for, from 0 to 1.
+    pub spread: f32,
 }
 
 /// A value for each pixel, or for each small group of them.
@@ -130,11 +134,18 @@ pub fn measure(planes: &[Plane; 3]) -> Vec<Visibility> {
         let threshold = average.powf(-1.0 / 3.0);
         // Even the busiest places do not hide everything.
         let threshold = threshold * (1.0 + (threshold / 3.6).powi(4)).powf(-0.25);
-        let chroma = chroma_visibility(average_color(planes, i));
+        let color = average_color(planes, i);
+        let chroma = chroma_visibility(color);
+        let tint = tint_visibility(color, threshold);
+        // Blocks with different errors can look uneven, but where all is flat, they would all
+        // round a faint tint the same way and lose it.
+        let spread = tint * (0.75 + 0.19 * threshold.powi(-6).min(1.0));
         Visibility {
             threshold,
             blocks: blocks.map(|v| (v / average).powf(0.4).clamp(0.25, 4.0)),
             chroma: chroma.map(|v| (v * threshold * threshold).clamp(0.3, 6.0)),
+            tint,
+            spread,
         }
     };
     visible.iter().enumerate().map(summarize).collect()
@@ -174,6 +185,17 @@ fn chroma_visibility([luma, u, v]: [f32; 3]) -> [f32; 2] {
         });
         seen[0] + seen[1]
     })
+}
+
+/// How much it matters to keep the exact tint of a macroblock, from 0 to 1.
+///
+/// It takes bits that are missing elsewhere, so it has to be worth it. A small change shows most
+/// next to gray, and less in strong colors. Dark places hide it, unless they are flat.
+fn tint_visibility([luma, u, v]: [f32; 3], threshold: f32) -> f32 {
+    let bright = luma / (luma + 20.0);
+    let flat = (0.9 / threshold).powi(2).min(1.0);
+    let strength = ((u - 128.0).powi(2) + (v - 128.0).powi(2)) / 32.0f32.powi(2);
+    (bright + (1.0 - bright) * flat) / (1.0 + strength)
 }
 
 /// The parts of a picture that are coded with different quality.
@@ -271,12 +293,15 @@ impl Weights {
         // An error in a coefficient is twice the one in the pixels.
         let scale = 1.0 / (luma[0] + luma[1] + luma[4] + luma[5]);
         let [u, v] = visibility.chroma;
+        let mut chroma = CHROMA;
+        // The first coefficient is the average color.
+        chroma[0] *= 1.0 + 1.3 * visibility.tint;
         Weights {
             luma: visibility
                 .blocks
                 .map(|block| luma.map(|weight| weight * scale * block)),
             luma_dc: [1.25 / 4.0 * luma[0] * scale; 16],
-            chroma: [u, 0.85 * v].map(|channel| CHROMA.map(|weight| weight * channel)),
+            chroma: [u, 0.85 * v].map(|channel| chroma.map(|weight| weight * channel)),
         }
     }
 }

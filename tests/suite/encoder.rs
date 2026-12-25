@@ -160,6 +160,39 @@ fn lossy_files_decode_to_a_similar_image() {
     }
 }
 
+/// Each tint is weaker than one step of the average color of a block, so blocks that are rounded
+/// on their own would all lose it.
+#[test]
+fn large_areas_keep_a_faint_tint_at_low_quality() {
+    const SIZE: u32 = 256;
+    for color in [[54, 60, 55], [60, 56, 52], [120, 124, 130], [206, 200, 196]] {
+        let shaded = image("tint", SIZE, SIZE, |x, y| {
+            let shade = (6.0 * (x as f32 / 40.0).sin() * (y as f32 / 30.0).cos()) as i32;
+            let [r, g, b] = color.map(|c| (c + shade) as u8);
+            [r, g, b, 255]
+        });
+        // How much more red and blue there is than green, on average.
+        let tint = |pixels: &[u8], size: usize| {
+            let mut sums = [0.0f64; 2];
+            for p in pixels.chunks_exact(size) {
+                sums[0] += f64::from(p[0]) - f64::from(p[1]);
+                sums[1] += f64::from(p[2]) - f64::from(p[1]);
+            }
+            sums.map(|sum| sum / f64::from(SIZE * SIZE))
+        };
+        let wanted = tint(&shaded.rgba, 4);
+        for effort in EFFORTS {
+            let file = encode_lossy(&shaded.rgba, SIZE, SIZE, ColorType::Rgba8, 10.0, effort);
+            let decoded = decode(&file.unwrap()).unwrap();
+            let found = tint(&decoded.pixels, decoded.color_type.bytes_per_pixel());
+            for (wanted, found) in wanted.iter().zip(found) {
+                let error = (wanted - found).abs();
+                assert!(error < 1.5, "{color:?} {effort:?}: {found} not {wanted}");
+            }
+        }
+    }
+}
+
 #[test]
 fn bad_lossy_input_is_refused() {
     let try_lossy = |width, quality| {

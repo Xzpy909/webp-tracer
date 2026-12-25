@@ -103,15 +103,20 @@ SSIMULACRA2 estimate how much of the difference people see. PSNR only measures t
 
 | Encoder | Size at equal CVVDP | at equal SSIMULACRA2 | at equal PSNR | Time |
 |---|---:|---:|---:|---:|
-| webp-tracer `Fast` | -20% | -11% | +14% | 1.4x |
-| webp-tracer `Default` | -24% | -14% | +8% | 3.6x |
-| webp-tracer `Best` | -24% | -15% | +8% | 9x |
+| webp-tracer `Fast` | -19% | -13% | +15% | 1.4x |
+| webp-tracer `Default` | -23% | -15% | +9% | 3.6x |
+| webp-tracer `Best` | -23% | -16% | +8% | 9x |
 | cwebp `-m 4` | 0 | 0 | 0 | 1x |
 | cwebp `-m 4 -sharp_yuv` | -3% | -5% | -4% | 1.6x |
 | cwebp `-m 6 -sharp_yuv` | -7% | -8% | -6% | 2.7x |
 
 Black and white comic pages gain the least. With `Default` they are 6% smaller at equal CVVDP, while
-the other kinds of images are all about 26% smaller.
+the other kinds of images are all about 25% smaller.
+
+At very low quality, a faint tint can be weaker than one step of the average color of a block.
+The encoder passes the rounding errors on to the blocks around, so large areas keep their tint
+instead of turning gray. At the file sizes of `cwebp -m 4` at qualities 2 to 35, the color error of
+a 32x32 thumbnail is on average 4% higher than with libwebp for these images (`Default`).
 
 `encode_lossy` needs about 10 bytes of memory per pixel for large images, or 15 with transparency.
 The pixels that you pass in come on top.
