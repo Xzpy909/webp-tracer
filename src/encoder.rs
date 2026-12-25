@@ -4,7 +4,7 @@ use crate::bit_writer::BitWriter;
 use crate::cluster::{group_tiles, Groups};
 use crate::histogram::{entropy_bits, Layout};
 use crate::huffman::PrefixCode;
-use crate::lz77::{prefix_encode, DistanceCodes, Matches, Parse, SearchLimits, Token};
+use crate::lz77::{prefix_encode, DistanceCodes, Matches, Parse, SearchLimits, Steps, Token};
 use crate::palette;
 use crate::pixel::{alpha, blue, green, red, OPAQUE_BLACK};
 use crate::transform::{
@@ -27,6 +27,18 @@ struct Settings {
 }
 
 impl Settings {
+    /// How to look for matches when only an estimate of the size is needed.
+    fn quick_search(&self) -> SearchLimits {
+        if self.parses == 0 {
+            // The image is coded with this one, so it does not have to be done again for that.
+            return self.search;
+        }
+        SearchLimits {
+            chain: 4,
+            good_length: 16,
+        }
+    }
+
     fn new(effort: Effort) -> Self {
         match effort {
             Effort::Fast => Settings {
@@ -78,6 +90,8 @@ struct Candidate {
     green_subtracted: bool,
     predictors: Option<TileMap>,
     colors: Option<TileMap>,
+    /// The parse to code the image with, if it is known already.
+    steps: Option<Steps>,
 }
 
 impl Candidate {
@@ -89,6 +103,7 @@ impl Candidate {
             green_subtracted: false,
             predictors: None,
             colors: None,
+            steps: None,
         }
     }
 
@@ -121,23 +136,23 @@ impl Candidate {
     }
 
     /// Estimates the size in bits from a quick parse.
-    fn quick_cost(&self) -> f64 {
-        let limits = SearchLimits {
-            chain: 4,
-            good_length: 16,
-        };
+    fn quick_cost(&mut self, settings: &Settings) -> f64 {
         let codes = DistanceCodes::new(self.width);
-        let parse = Matches::find(&self.pixels, self.width, &codes, limits)
+        let parse = Matches::find(&self.pixels, self.width, &codes, settings.quick_search())
             .parse_lazily(literal_bits(&self.pixels));
         let cost = [0, 8].map(|cache_bits| {
             let layout = Layout::new(cache_bits);
             layout.cost(&layout.count(parse.tokens(cache_bits)))
         });
         let palette_bits = self.palette.as_ref().map_or(0, |p| p.len() * 12);
-        cost[0].min(cost[1]) + parse.extra_bits() as f64 + palette_bits as f64
+        let cost = cost[0].min(cost[1]) + parse.extra_bits() as f64 + palette_bits as f64;
+        if settings.parses == 0 {
+            self.steps = Some(parse.into_steps());
+        }
+        cost
     }
 
-    fn write(&self, height: usize, settings: &Settings, mut out: BitWriter) -> Vec<u8> {
+    fn write(self, height: usize, settings: &Settings, mut out: BitWriter) -> Vec<u8> {
         if let Some(palette) = &self.palette {
             out.write(1, 1);
             out.write(PALETTE_TRANSFORM, 2);
@@ -161,7 +176,14 @@ impl Candidate {
             }
         }
         out.write(0, 1);
-        write_main_image(&self.pixels, self.width, height, settings, &mut out);
+        write_main_image(
+            &self.pixels,
+            self.steps,
+            self.width,
+            height,
+            settings,
+            &mut out,
+        );
         out.finish()
     }
 }
@@ -176,8 +198,11 @@ struct Shortlist {
 
 impl Shortlist {
     /// Adds a candidate, and drops the ones that have no chance any more.
-    fn add(&mut self, candidate: Candidate) {
-        self.list.push((candidate.quick_cost(), candidate));
+    fn add(&mut self, mut candidate: Candidate, settings: &Settings) {
+        // Most often the last one stays. The parse of another one can be made again, and until
+        // then its memory is of better use.
+        self.list.iter_mut().for_each(|(_, c)| c.steps = None);
+        self.list.push((candidate.quick_cost(settings), candidate));
         let lowest = self.list.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
         self.list.retain(|c| c.0 <= lowest * self.margin);
     }
@@ -258,29 +283,31 @@ fn find_candidates(
         }
         for palette in palettes {
             let indexed = plain().replace_with_indices(palette);
-            shortlist.add(indexed.clone());
-            shortlist.add(indexed.predict(tile_bits, settings));
+            shortlist.add(indexed.clone(), settings);
+            shortlist.add(indexed.predict(tile_bits, settings), settings);
         }
         if is_gray {
             return shortlist;
         }
     } else {
-        shortlist.add(plain());
+        shortlist.add(plain(), settings);
     }
     shortlist.add(
         plain()
             .subtract_green()
             .predict(tile_bits, settings)
             .decorrelate(height, color_tile_bits),
+        settings,
     );
     if settings.try_all {
         if !has_palette {
-            shortlist.add(plain().subtract_green());
+            shortlist.add(plain().subtract_green(), settings);
         }
         shortlist.add(
             plain()
                 .predict(tile_bits, settings)
                 .decorrelate(height, color_tile_bits),
+            settings,
         );
     }
     shortlist
@@ -354,14 +381,21 @@ fn write_small_image(pixels: &[u32], width: usize, settings: &Settings, out: &mu
 
 fn write_main_image(
     pixels: &[u32],
+    steps: Option<Steps>,
     width: usize,
     height: usize,
     settings: &Settings,
     out: &mut BitWriter,
 ) {
     let codes = DistanceCodes::new(width);
-    let matches = Matches::find(pixels, width, &codes, settings.search);
-    let mut parse = matches.clone().parse_lazily(literal_bits(pixels));
+    let mut matches = None;
+    let mut parse = if let Some(steps) = steps {
+        Parse::from_steps(pixels, &codes, steps)
+    } else {
+        let found = Matches::find(pixels, width, &codes, settings.search);
+        matches = (settings.parses > 0).then(|| found.clone());
+        found.parse_lazily(literal_bits(pixels))
+    };
     let cache_bits = choose_cache(&parse, settings.cache_bits);
     let layout = Layout::new(cache_bits);
     let tile_bits = tile_bits_for(width, height, 4, settings.max_tiles);
@@ -376,24 +410,26 @@ fn write_main_image(
         )
     };
 
-    // Each parse goes before the next one is made, because they take a lot of memory.
-    if settings.parses > 0 {
+    let mut groups;
+    if let Some(matches) = matches {
+        // Each parse goes before the next one is made, because they take a lot of memory.
         let costs = [layout.symbol_costs(&layout.count(parse.tokens(cache_bits)))];
         drop(parse);
         parse = matches.parse_cheapest(cache_bits, &costs, |_| 0);
-    }
-    let mut groups = group(&parse);
-    for _ in 0..settings.parses {
-        let costs: Vec<_> = groups
-            .counts
-            .iter()
-            .map(|c| layout.symbol_costs(c))
-            .collect();
-        drop(parse);
-        parse = matches.parse_cheapest(cache_bits, &costs, |at| groups.at(at, width));
+        groups = group(&parse);
+        for _ in 0..settings.parses {
+            let costs: Vec<_> = groups
+                .counts
+                .iter()
+                .map(|c| layout.symbol_costs(c))
+                .collect();
+            drop(parse);
+            parse = matches.parse_cheapest(cache_bits, &costs, |at| groups.at(at, width));
+            groups = group(&parse);
+        }
+    } else {
         groups = group(&parse);
     }
-    drop(matches);
 
     write_cache_info(cache_bits, out);
     if groups.counts.len() == 1 {

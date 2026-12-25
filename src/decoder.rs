@@ -254,7 +254,13 @@ fn pixel_distance(code: usize, width: usize) -> usize {
 #[inline]
 fn copy_pixels(pixels: &mut [u32], at: usize, distance: usize, length: usize) {
     let from = at - distance;
-    if distance >= length {
+    if length < 8 {
+        // Too short for the calls below to pay off.
+        let pixels = &mut pixels[from..at + length];
+        for i in 0..length {
+            pixels[distance + i] = pixels[i];
+        }
+    } else if distance >= length {
         pixels.copy_within(from..from + length, at);
     } else if distance == 1 {
         let color = pixels[from];
@@ -295,7 +301,10 @@ fn read_image(
     let total = width * height;
     let mut pixels = vec![OPAQUE_BLACK; total];
     let mut at = 0;
+    // A copy can stay in registers, which makes this much faster.
+    let mut local = bits.clone();
     while at < total {
+        let bits = &mut local;
         let (group, tile_left) = groups.at(at, width);
         let run_end = at.saturating_add(tile_left).min(total);
         while at < run_end {
@@ -304,11 +313,11 @@ fn read_image(
                 pixels[at] = match group.fixed_channels {
                     Some(channels) => channels | u32::from(symbol) << 8,
                     None => {
-                        // Two symbols take at most 30 bits.
-                        bits.refill();
+                        // Three symbols take at most 45 bits, so there are enough for these two.
                         let red = group.red.read_loaded(bits);
                         let blue = group.blue.read_loaded(bits);
-                        let alpha = group.alpha.read_symbol(bits);
+                        let alpha = group.alpha.only_symbol();
+                        let alpha = alpha.unwrap_or_else(|| group.alpha.read_symbol(bits));
                         argb(alpha, red, symbol, blue)
                     }
                 };
@@ -338,5 +347,6 @@ fn read_image(
         }
         bits.check()?;
     }
+    *bits = local;
     Ok(pixels)
 }

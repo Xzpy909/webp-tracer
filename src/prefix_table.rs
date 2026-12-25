@@ -5,7 +5,7 @@ use crate::huffman::{CODE_LENGTH_ORDER, MAX_CODE_LENGTH};
 use crate::DecodeError;
 
 /// Longer code words need a second lookup.
-const ROOT_BITS: u32 = 9;
+const ROOT_BITS: u32 = 8;
 
 /// What a few bits of input stand for.
 #[derive(Clone, Copy, Default)]
@@ -36,6 +36,7 @@ impl PrefixTable {
     }
 
     /// The symbol, if the code has only one.
+    #[inline]
     pub fn only_symbol(&self) -> Option<u16> {
         match self.entries[..] {
             [entry] => Some(entry.value),
@@ -118,7 +119,7 @@ impl PrefixTable {
     }
 
     /// Reads a symbol from bits that are already loaded, at most 15 of them.
-    #[inline]
+    #[inline(always)]
     pub fn read_loaded(&self, bits: &mut BitReader) -> u16 {
         let next = bits.peek();
         let mut entry = self.entries[(next & self.root_mask) as usize];
@@ -130,7 +131,7 @@ impl PrefixTable {
         entry.value
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn read_symbol(&self, bits: &mut BitReader) -> u16 {
         bits.refill();
         self.read_loaded(bits)

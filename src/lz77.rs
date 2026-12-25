@@ -149,6 +149,8 @@ fn next_length(pixels: &[u32], from: usize, at: usize, length: usize) -> usize {
     match length {
         // It ends at the same place, because something other than the limit ended it.
         1..MAX_LENGTH => length - 1,
+        // Often there is no match, and this tells so without a call.
+        0 if pixels[from] != pixels[at] => 0,
         _ => match_length(pixels, from, at, length.saturating_sub(1)),
     }
 }
@@ -187,6 +189,37 @@ impl Neighbours {
     }
 }
 
+/// Stands for no position at all, and is out of reach of every other one.
+const NONE: u32 = u32::MAX;
+/// A place in the chain is used again when the last position there is out of reach.
+const WINDOW: usize = 1 << DISTANCE_BITS;
+
+/// The first position from `candidate` on along the chain that has the wanted pixel.
+///
+/// Every position that does not have it takes one of the `tries`.
+#[inline]
+fn follow(
+    pixels: &[u32],
+    chain: &[u32],
+    at: usize,
+    wanted: u32,
+    mut candidate: u32,
+    tries: &mut usize,
+) -> Option<usize> {
+    while *tries > 0 {
+        let from = candidate as usize;
+        if at.wrapping_sub(from) > MAX_DISTANCE {
+            return None;
+        }
+        if pixels[from] == wanted {
+            return Some(from);
+        }
+        candidate = chain[from % WINDOW];
+        *tries -= 1;
+    }
+    None
+}
+
 /// The best match for each pixel of an image, among those that were tried.
 #[derive(Clone)]
 pub struct Matches<'a> {
@@ -203,9 +236,6 @@ impl<'a> Matches<'a> {
         codes: &'a DistanceCodes,
         limits: SearchLimits,
     ) -> Self {
-        const NONE: u32 = u32::MAX;
-        /// A place in the chain is used again when the last position there is out of reach.
-        const WINDOW: usize = 1 << DISTANCE_BITS;
         let n = pixels.len();
         let mut found = Vec::with_capacity(n);
         let mut heads = vec![NONE; 1 << HASH_BITS];
@@ -248,20 +278,17 @@ impl<'a> Matches<'a> {
                 } else {
                     limits.chain / 4
                 };
-                while candidate != NONE && tries > 0 && (best.length as usize) < limits.good_length
-                {
-                    let from = candidate as usize;
-                    if at - from > MAX_DISTANCE {
-                        break;
-                    }
+                while tries > 0 && (best.length as usize) < limits.good_length {
                     // Distances only grow along the chain, so a match has to be longer to win.
                     let probe = best.length as usize;
-                    if at + probe >= n {
+                    let Some(&wanted) = pixels.get(at + probe) else {
                         break;
-                    }
-                    if pixels[from + probe] == pixels[at + probe]
-                        && pixels[from + probe / 2] == pixels[at + probe / 2]
-                    {
+                    };
+                    let next = follow(&pixels[probe..], &chain, at, wanted, candidate, &mut tries);
+                    let Some(from) = next else {
+                        break;
+                    };
+                    if pixels[from + probe / 2] == pixels[at + probe / 2] {
                         let found = Match {
                             length: match_length(pixels, from, at, 0) as u32,
                             distance: (at - from) as u32,
@@ -316,7 +343,7 @@ impl<'a> Matches<'a> {
         Parse {
             pixels: self.pixels,
             codes: self.codes,
-            steps,
+            steps: Steps(steps),
         }
     }
 
@@ -412,31 +439,46 @@ impl<'a> Matches<'a> {
         Parse {
             pixels,
             codes: self.codes,
-            steps,
+            steps: Steps(steps),
         }
     }
 }
+
+/// The copies of a [`Parse`], in the order of the image. A single pixel is there as no match.
+#[derive(Clone)]
+pub struct Steps(Vec<PackedMatch>);
 
 /// The image split into copies and single pixels.
 pub struct Parse<'a> {
     pixels: &'a [u32],
     codes: &'a DistanceCodes,
-    /// The copies in the order of the image. A single pixel is there as no match.
-    steps: Vec<PackedMatch>,
+    steps: Steps,
 }
 
-impl Parse<'_> {
+impl<'a> Parse<'a> {
+    /// A parse of these pixels that was taken apart by [`Parse::into_steps`].
+    pub fn from_steps(pixels: &'a [u32], codes: &'a DistanceCodes, steps: Steps) -> Self {
+        Parse {
+            pixels,
+            codes,
+            steps,
+        }
+    }
+
+    pub fn into_steps(self) -> Steps {
+        self.steps
+    }
+
     /// The tokens for the image, with a color cache of this size or without one if it is zero.
     pub fn tokens(&self, cache_bits: u32) -> impl Iterator<Item = Token> + '_ {
         let mut tokenizer = Tokenizer::new(self.pixels, self.codes, cache_bits);
-        self.steps
-            .iter()
-            .map(move |step| tokenizer.token(step.unpack()))
+        let steps = &self.steps.0;
+        steps.iter().map(move |step| tokenizer.token(step.unpack()))
     }
 
     /// How many bits the lengths and distances take besides their symbols.
     pub fn extra_bits(&self) -> u64 {
-        let copies = self.steps.iter().map(|s| s.unpack());
+        let copies = self.steps.0.iter().map(|s| s.unpack());
         copies
             .filter(|m| m.length > 0)
             .map(|m| {

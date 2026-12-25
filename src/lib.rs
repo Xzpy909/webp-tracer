@@ -41,6 +41,7 @@ pub use animation::{Animation, AnimationEncoder, Compression, Frame, Frames};
 pub use metadata::{read_metadata, write_metadata, Metadata};
 
 use container::{Chunks, EncodedImage, ImageData};
+use pixel::{store_rgb, store_rgba};
 use std::fmt;
 
 /// The largest width or height a WebP image can have. For lossy images it is one less.
@@ -321,8 +322,8 @@ fn decode_pixels(
             let argb = decoder::decode_vp8l(stream)?;
             let mut pixels = vec![0; argb.len() * size];
             match color_type {
-                ColorType::Rgb8 => write_pixels(&argb, &mut pixels, |[_, r, g, b]| [r, g, b]),
-                ColorType::Rgba8 => write_pixels(&argb, &mut pixels, |[a, r, g, b]| [r, g, b, a]),
+                ColorType::Rgb8 => write_pixels(&argb, &mut pixels, store_rgb),
+                ColorType::Rgba8 => write_pixels(&argb, &mut pixels, store_rgba),
             }
             Ok(pixels)
         }
@@ -341,8 +342,22 @@ fn decode_pixels(
     }
 }
 
-fn write_pixels<const N: usize>(argb: &[u32], out: &mut [u8], order: impl Fn([u8; 4]) -> [u8; N]) {
-    for (to, p) in out.chunks_exact_mut(N).zip(argb) {
-        to.copy_from_slice(&order(p.to_be_bytes()));
+fn write_pixels<const BYTES: usize>(
+    argb: &[u32],
+    out: &mut [u8],
+    store: impl Fn(&[u32; 32], &mut [u8; BYTES]),
+) {
+    for (from, to) in argb.chunks(32).zip(out.chunks_mut(BYTES)) {
+        let mut pixels = [0; 32];
+        pixels[..from.len()].copy_from_slice(from);
+        // Red and blue trade places.
+        let pixels = pixels.map(|p| p & 0xff00_ff00 | p >> 16 & 0xff | (p & 0xff) << 16);
+        if let Some(to) = to.first_chunk_mut() {
+            store(&pixels, to);
+        } else {
+            let mut bytes = [0; BYTES];
+            store(&pixels, &mut bytes);
+            to.copy_from_slice(&bytes[..to.len()]);
+        }
     }
 }

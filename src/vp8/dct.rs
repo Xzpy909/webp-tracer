@@ -1,5 +1,7 @@
 //! The transforms between pixels and coefficients.
 
+use super::predict::{Workspace, STRIDE};
+
 /// The coefficients or residuals of a 4x4 block, row by row.
 pub type Block = [i16; 16];
 
@@ -55,36 +57,48 @@ fn butterfly(a: i32, b: i32, c: i32, d: i32) -> [i32; 4] {
     [even + high, odd + low, odd - low, even - high]
 }
 
-/// Transforms the coefficients and adds them to the 4x4 pixels at the start of `pixels`.
-pub fn add_inverse_dct(coefficients: &Block, pixels: &mut [u8], stride: usize) {
-    let input = coefficients.map(i32::from);
+/// Transforms the coefficients and adds them to the 4x4 pixels that start at `at`.
+pub fn add_inverse_dct(coefficients: &Block, work: &mut Workspace, at: usize) {
+    let mut columns = [[0; 4]; 4];
     // Column by column first.
-    let columns: [[i32; 4]; 4] =
-        std::array::from_fn(|i| butterfly(input[i], input[4 + i], input[8 + i], input[12 + i]));
-    for (y, row) in pixels.chunks_mut(stride).take(4).enumerate() {
-        let [a, b, c, d] = [0, 1, 2, 3].map(|x: usize| columns[x][y]);
+    for (i, column) in columns.iter_mut().enumerate() {
+        let [a, b, c, d] = [
+            coefficients[i],
+            coefficients[4 + i],
+            coefficients[8 + i],
+            coefficients[12 + i],
+        ];
+        *column = butterfly(a.into(), b.into(), c.into(), d.into());
+    }
+    for y in 0..4 {
+        let [a, b, c, d] = [columns[0][y], columns[1][y], columns[2][y], columns[3][y]];
         let residuals = butterfly(a + 4, b, c, d);
-        for (p, residual) in row[..4].iter_mut().zip(residuals) {
-            *p = (i32::from(*p) + (residual >> 3)).clamp(0, 255) as u8;
+        let row = &mut work[at + y * STRIDE..][..4];
+        for x in 0..4 {
+            row[x] = (i32::from(row[x]) + (residuals[x] >> 3)).clamp(0, 255) as u8;
         }
     }
 }
 
 /// The same as [`add_inverse_dct`], for a block that has only its first coefficient.
-pub fn add_dc(coefficient: i16, pixels: &mut [u8], stride: usize) {
+pub fn add_dc(coefficient: i16, work: &mut Workspace, at: usize) {
     let residual = (i32::from(coefficient) + 4) >> 3;
-    for row in pixels.chunks_mut(stride).take(4) {
-        for p in &mut row[..4] {
+    for y in 0..4 {
+        for p in &mut work[at + y * STRIDE..][..4] {
             *p = (i32::from(*p) + residual).clamp(0, 255) as u8;
         }
     }
 }
 
+/// The square root of 2 times the cosine and the sine of 22.5 degrees, in 1/4096.
+pub const COS: i32 = 5352;
+pub const SIN: i32 = 2217;
+
 /// Transforms the differences of a 4x4 block to coefficients.
+///
+/// The encoder transforms several blocks at once, and this shows what the results have to be.
+#[cfg(test)]
 pub fn forward_dct(differences: &Block) -> Block {
-    // The square root of 2 times the cosine and the sine of 22.5 degrees, in 1/4096.
-    const COS: i32 = 5352;
-    const SIN: i32 = 2217;
     let transform = |[a, b, c, d]: [i32; 4]| {
         let (outer, inner) = (a + d, b + c);
         let (outer_difference, inner_difference) = (a - d, b - c);
@@ -146,10 +160,11 @@ mod tests {
         let mut noise = noise();
         for _ in 0..1000 {
             let differences: Block = std::array::from_fn(|_| (noise.next().unwrap() % 128) as i16);
-            let mut pixels = [100; 16];
-            add_inverse_dct(&forward_dct(&differences), &mut pixels, 4);
-            for (p, d) in pixels.iter().zip(differences) {
-                assert!((i32::from(*p) - 100 - i32::from(d)).abs() <= 1);
+            let mut pixels = [100; 17 * STRIDE];
+            add_inverse_dct(&forward_dct(&differences), &mut pixels, 0);
+            for (i, d) in differences.into_iter().enumerate() {
+                let p = pixels[i / 4 * STRIDE + i % 4];
+                assert!((i32::from(p) - 100 - i32::from(d)).abs() <= 1);
             }
         }
     }
@@ -164,7 +179,7 @@ mod tests {
                     i16::MAX
                 }
             });
-            add_inverse_dct(&coefficients, &mut [100; 16], 4);
+            add_inverse_dct(&coefficients, &mut [100; 17 * STRIDE], 0);
             inverse_wht(&coefficients);
         }
     }

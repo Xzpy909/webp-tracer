@@ -68,15 +68,17 @@ pub const ORIGIN: usize = STRIDE + 1;
 /// The rows continue for four pixels past the block, for the 4x4 blocks that look there.
 pub type Workspace = [u8; 17 * STRIDE];
 
-/// Predicts a square block of `size` pixels.
+/// Predicts a square block with sides of `SIZE` pixels.
 ///
 /// `has_top` and `has_left` tell whether the edges are inside the image.
-pub fn predict(work: &mut Workspace, size: usize, mode: Mode, has_top: bool, has_left: bool) {
+pub fn predict<const SIZE: usize>(work: &mut Workspace, mode: Mode, has_top: bool, has_left: bool) {
+    let mut above = [0; SIZE];
+    above.copy_from_slice(&work[1..=SIZE]);
     match mode {
         Mode::Dc => {
-            let top = work[1..=size].iter().map(|&p| u32::from(p));
-            let left = (1..=size).map(|y| u32::from(work[y * STRIDE]));
-            let size_bits = size.ilog2();
+            let top = above.iter().map(|&p| u32::from(p));
+            let left = (1..=SIZE).map(|y| u32::from(work[y * STRIDE]));
+            let size_bits = SIZE.ilog2();
             let average = |sum: u32, bits: u32| ((sum + (1 << (bits - 1))) >> bits) as u8;
             let value = match (has_top, has_left) {
                 (true, true) => average(top.chain(left).sum(), size_bits + 1),
@@ -84,36 +86,38 @@ pub fn predict(work: &mut Workspace, size: usize, mode: Mode, has_top: bool, has
                 (false, true) => average(left.sum(), size_bits),
                 (false, false) => 128,
             };
-            for row in work.chunks_exact_mut(STRIDE).skip(1).take(size) {
-                row[1..=size].fill(value);
-            }
+            fill_rows(work, ORIGIN, |_| [value; SIZE]);
         }
-        Mode::TrueMotion => true_motion(work, ORIGIN, size),
-        Mode::Vertical => {
-            for y in 1..=size {
-                work.copy_within(1..=size, y * STRIDE + 1);
-            }
-        }
-        Mode::Horizontal => {
-            for row in work.chunks_exact_mut(STRIDE).skip(1).take(size) {
-                let left = row[0];
-                row[1..=size].fill(left);
-            }
-        }
+        Mode::TrueMotion => true_motion::<SIZE>(work, ORIGIN),
+        Mode::Vertical => fill_rows(work, ORIGIN, |_| above),
+        Mode::Horizontal => fill_rows(work, ORIGIN, |left| [left; SIZE]),
+    }
+}
+
+/// Sets each row of the block that starts at `at`, given the pixel to the left of it.
+#[inline(always)]
+fn fill_rows<const SIZE: usize>(work: &mut Workspace, at: usize, row: impl Fn(u8) -> [u8; SIZE]) {
+    for y in 0..SIZE {
+        let line = &mut work[at - 1 + y * STRIDE..][..=SIZE];
+        let pixels = row(line[0]);
+        line[1..].copy_from_slice(&pixels);
     }
 }
 
 #[inline]
-fn true_motion(work: &mut Workspace, at: usize, size: usize) {
-    let (above, rows) = work.split_at_mut(at - 1);
-    let above = &above[at - STRIDE - 1..][..=size];
-    let corner = i32::from(above[0]);
-    for row in rows.chunks_mut(STRIDE).take(size) {
-        let change = i32::from(row[0]) - corner;
-        for (p, &top) in row[1..=size].iter_mut().zip(&above[1..]) {
-            *p = (i32::from(top) + change).clamp(0, 255) as u8;
+fn true_motion<const SIZE: usize>(work: &mut Workspace, at: usize) {
+    let corner = i16::from(work[at - STRIDE - 1]);
+    let mut above = [0; SIZE];
+    above.copy_from_slice(&work[at - STRIDE..][..SIZE]);
+    let above = above.map(i16::from);
+    fill_rows(work, at, |left| {
+        let change = i16::from(left) - corner;
+        let mut row = [0; SIZE];
+        for (p, top) in row.iter_mut().zip(above) {
+            *p = (top + change).clamp(0, 255) as u8;
         }
-    }
+        row
+    });
 }
 
 #[inline]
@@ -126,22 +130,73 @@ fn average3(a: u8, b: u8, c: u8) -> u8 {
     ((u32::from(a) + 2 * u32::from(b) + u32::from(c) + 2) >> 2) as u8
 }
 
-/// Predicts the 4x4 block that starts at `at`.
-pub fn predict_block(work: &mut Workspace, at: usize, mode: BlockMode) {
-    if mode == BlockMode::TrueMotion {
-        return true_motion(work, at, 4);
-    }
-    // The edge from the bottom left, around the corner, to the top right:
-    // four pixels on the left, the corner, and eight pixels above.
+/// The pixels around a 4x4 block: from the bottom left, around the corner, to the top right.
+///
+/// There are four on the left, the corner, and eight above.
+type Edge = [u8; 13];
+
+#[inline]
+fn load_edge(work: &Workspace, at: usize) -> Edge {
     let above = at - STRIDE - 1;
     let mut edge = [0; 13];
     for (i, p) in edge[..4].iter_mut().enumerate() {
         *p = work[at - 1 + (3 - i) * STRIDE];
     }
     edge[4..].copy_from_slice(&work[above..above + 9]);
-    // The averages of two or three neighbours on the edge, by the index of the middle one.
-    let two = |i: usize| average2(edge[i], edge[i + 1]);
-    let three = |i: usize| average3(edge[i - 1], edge[i], edge[i + 1]);
+    edge
+}
+
+/// Predicts the 4x4 block that starts at `at`.
+pub fn predict_block(work: &mut Workspace, at: usize, mode: BlockMode) {
+    let block = block_pixels(&Averages::new(load_edge(work, at)), mode);
+    store_pixels(work, at, &block);
+}
+
+/// The predictions of all modes for the block that starts at `at`, in the order of their numbers.
+pub fn predict_all(work: &Workspace, at: usize) -> [[u8; 16]; 10] {
+    let averages = Averages::new(load_edge(work, at));
+    let mut blocks = [[0; 16]; 10];
+    for (block, mode) in blocks.iter_mut().zip(BlockMode::ALL) {
+        *block = block_pixels(&averages, mode);
+    }
+    blocks
+}
+
+/// Puts the pixels of a 4x4 block into the workspace.
+#[inline]
+pub fn store_pixels(work: &mut Workspace, at: usize, block: &[u8; 16]) {
+    for y in 0..4 {
+        work[at + y * STRIDE..][..4].copy_from_slice(&block[4 * y..][..4]);
+    }
+}
+
+/// An edge with its averages, by the index of the first or the middle value that they are of.
+struct Averages {
+    edge: Edge,
+    two: [u8; 12],
+    three: [u8; 12],
+}
+
+impl Averages {
+    #[inline]
+    fn new(edge: Edge) -> Self {
+        let mut two = [0; 12];
+        let mut three = [0; 12];
+        for i in 0..12 {
+            two[i] = average2(edge[i], edge[i + 1]);
+        }
+        for i in 1..12 {
+            three[i] = average3(edge[i - 1], edge[i], edge[i + 1]);
+        }
+        Averages { edge, two, three }
+    }
+}
+
+#[inline]
+fn block_pixels(averages: &Averages, mode: BlockMode) -> [u8; 16] {
+    let Averages { edge, two, three } = averages;
+    let two = |i: usize| two[i];
+    let three = |i: usize| three[i];
     const CORNER: usize = 4;
     const TOP: usize = 5;
 
@@ -204,9 +259,13 @@ pub fn predict_block(work: &mut Workspace, at: usize, mode: BlockMode) {
                 [bottom; 4],
             ]
         }
-        BlockMode::TrueMotion => unreachable!("handled above"),
+        BlockMode::TrueMotion => [3, 2, 1, 0].map(|left| {
+            let change = i16::from(edge[left]) - i16::from(edge[CORNER]);
+            let above = [edge[TOP], edge[TOP + 1], edge[TOP + 2], edge[TOP + 3]];
+            above.map(|top| (i16::from(top) + change).clamp(0, 255) as u8)
+        }),
     };
-    for (row, values) in work[at..].chunks_mut(STRIDE).zip(block) {
-        row[..4].copy_from_slice(&values);
-    }
+    let mut pixels = [0; 16];
+    pixels.copy_from_slice(block.as_flattened());
+    pixels
 }

@@ -174,14 +174,29 @@ pub fn n_log_n(n: u32) -> f64 {
     table.get(n as usize).copied().unwrap_or_else(|| exact(n))
 }
 
+/// Calls `f` with every count that is not zero.
+#[inline(always)]
+fn for_each_used(counts: &[u32], mut f: impl FnMut(u32)) {
+    let mut used = [0; 256];
+    for part in counts.chunks(256) {
+        // Collecting them first takes no branch that depends on the counts.
+        let mut n = 0;
+        for &count in part {
+            used[n % 256] = count;
+            n += usize::from(count > 0);
+        }
+        used[..n].iter().for_each(|&count| f(count));
+    }
+}
+
 /// The Shannon entropy of the counts, in total bits.
 pub fn entropy_bits(counts: &[u32]) -> f64 {
     let mut total = 0;
     let mut sum = 0.0;
-    for &count in counts.iter().filter(|&&c| c > 0) {
+    for_each_used(counts, |count| {
         total += count;
         sum += n_log_n(count);
-    }
+    });
     n_log_n(total) - sum
 }
 
@@ -193,7 +208,7 @@ fn code_bits(counts: &[u32]) -> f64 {
     let mut total = 0;
     let mut sum = 0.0;
     let mut largest = [0u32; 3];
-    for &count in counts.iter().filter(|&&c| c > 0) {
+    for_each_used(counts, |count| {
         total += count;
         sum += n_log_n(count);
         if count > largest[2] {
@@ -205,7 +220,7 @@ fn code_bits(counts: &[u32]) -> f64 {
                 largest.swap(0, 1);
             }
         }
-    }
+    });
     let mut bits = 0.0;
     for count in largest {
         if 2 * count <= total || count == total {
@@ -220,18 +235,15 @@ fn code_bits(counts: &[u32]) -> f64 {
 
 /// A rough size for the description of a prefix code.
 fn header_bits(counts: &[u32]) -> f64 {
-    let mut used = 0;
-    let mut gaps = 0;
-    let mut in_gap = false;
-    for &count in counts {
-        used += usize::from(count > 0);
-        gaps += usize::from(count == 0 && !in_gap);
-        in_gap = count == 0;
-    }
+    let used: u32 = counts.iter().map(|&count| u32::from(count > 0)).sum();
+    // Every gap starts with a zero that comes first or after a count.
+    let pairs = counts.iter().zip(counts.get(1..).unwrap_or_default());
+    let starts = pairs.map(|(&a, &b)| u32::from(a > 0) & u32::from(b == 0));
+    let gaps = starts.sum::<u32>() + u32::from(counts.first() == Some(&0));
     match used {
         0 => 4.0,
         1 => 11.0,
         2 => 19.0,
-        _ => 40.0 + 2.8 * used as f64 + 3.5 * gaps as f64,
+        _ => 40.0 + 2.8 * f64::from(used) + 3.5 * f64::from(gaps),
     }
 }

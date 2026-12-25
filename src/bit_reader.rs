@@ -3,11 +3,14 @@ use crate::DecodeError;
 /// Reads bits starting from the least significant bit of each byte.
 ///
 /// Past the end of the data it gives zeros, which [`BitReader::check`] reports later.
+#[derive(Clone)]
 pub struct BitReader<'a> {
     data: &'a [u8],
     /// The next byte to load. It keeps counting past the end of the data.
     position: usize,
+    /// The next bits, the first one lowest.
     loaded: u64,
+    /// How many of them count. There may be more, but loading will put the same ones there again.
     loaded_bits: u32,
 }
 
@@ -21,24 +24,18 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    /// Makes at least 32 bits ready for `peek` and `skip`.
-    #[inline]
+    /// Makes at least 56 bits ready for `peek` and `skip`.
+    #[inline(always)]
     pub fn refill(&mut self) {
-        if self.loaded_bits < 32 {
-            let word = match self.data.get(self.position..) {
-                Some(&[a, b, c, d, ..]) => u32::from_le_bytes([a, b, c, d]),
-                rest => {
-                    let mut bytes = [0; 4];
-                    for (to, from) in bytes.iter_mut().zip(rest.unwrap_or_default()) {
-                        *to = *from;
-                    }
-                    u32::from_le_bytes(bytes)
-                }
-            };
-            self.loaded |= u64::from(word) << self.loaded_bits;
-            self.loaded_bits += 32;
-            self.position += 4;
-        }
+        let word = match self.data.get(self.position..) {
+            Some(&[a, b, c, d, e, f, g, h, ..]) => u64::from_le_bytes([a, b, c, d, e, f, g, h]),
+            rest => last_word(rest.unwrap_or_default()),
+        };
+        self.loaded |= word << self.loaded_bits;
+        // Only whole bytes.
+        let bytes = (63 - self.loaded_bits) / 8;
+        self.position += bytes as usize;
+        self.loaded_bits += 8 * bytes;
     }
 
     /// The loaded bits, the next one lowest.
@@ -78,4 +75,12 @@ impl<'a> BitReader<'a> {
         }
         Ok(())
     }
+}
+
+/// The last bytes of the data, with zeros after them.
+#[cold]
+fn last_word(rest: &[u8]) -> u64 {
+    let mut bytes = [0; 8];
+    bytes[..rest.len()].copy_from_slice(rest);
+    u64::from_le_bytes(bytes)
 }

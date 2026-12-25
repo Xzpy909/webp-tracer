@@ -1,8 +1,8 @@
 //! Undoing the transforms, to get the pixels of the image back.
 
 use crate::palette::packing_bits;
-use crate::pixel::{add, green, OPAQUE_BLACK};
-use crate::transform::{color_delta, predict, TileMap};
+use crate::pixel::{add, green, Wide, OPAQUE_BLACK};
+use crate::transform::{predict, predict_wide, TileMap};
 
 /// Adds the green value back to red and blue.
 pub fn add_green(pixels: &mut [u32]) {
@@ -64,12 +64,15 @@ fn add_span(row: &mut [u32], above: &[u32], columns: std::ops::Range<usize>, mod
                 $($constant => add_span_with(row, above, columns, |l, t, tr, tl| {
                     predict($constant, l, t, tr, tl)
                 }),)*
+                11 => add_span_wide(row, above, columns, |l, t, tl| predict_wide(11, l, t, tl)),
+                12 => add_span_wide(row, above, columns, |l, t, tl| predict_wide(12, l, t, tl)),
+                13 => add_span_wide(row, above, columns, |l, t, tl| predict_wide(13, l, t, tl)),
                 // The two unused modes predict black, as they do in libwebp.
                 _ => add_span_with(row, above, columns, |_, _, _, _| OPAQUE_BLACK),
             }
         };
     }
-    with_constant_mode!(0 1 2 3 4 5 6 7 8 9 10 11 12 13);
+    with_constant_mode!(0 1 2 3 4 5 6 7 8 9 10);
 }
 
 #[inline(always)]
@@ -90,21 +93,63 @@ fn add_span_with(
     }
 }
 
+/// Like [`add_span_with`], but keeps the pixels unpacked from one to the next.
+#[inline(always)]
+fn add_span_wide(
+    row: &mut [u32],
+    above: &[u32],
+    columns: std::ops::Range<usize>,
+    predict: impl Fn(Wide, Wide, Wide) -> Wide,
+) {
+    if columns.is_empty() {
+        return;
+    }
+    let mut left = Wide::new(row[columns.start - 1]);
+    let mut top_left = Wide::new(above[columns.start - 1]);
+    let above = &above[columns.clone()];
+    for (p, &a) in row[columns].iter_mut().zip(above) {
+        let top = Wide::new(a);
+        left = Wide::new(*p).add(predict(left, top, top_left));
+        *p = left.pack();
+        top_left = top;
+    }
+}
+
 /// Adds back what green told about red, and what green and red told about blue.
 pub fn correlate_colors(pixels: &mut [u32], width: usize, map: &TileMap) {
     for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
         for (columns, value) in tiles(map, width, y) {
-            let [_, red_to_blue, green_to_blue, green_to_red] =
-                value.to_be_bytes().map(|m| m as i8);
-            for p in &mut row[columns] {
-                let [a, r, g, b] = p.to_be_bytes();
-                let r = r.wrapping_add(color_delta(green_to_red, g));
-                let b = b
-                    .wrapping_add(color_delta(green_to_blue, g))
-                    .wrapping_add(color_delta(red_to_blue, r));
-                *p = u32::from_be_bytes([a, r, g, b]);
+            let multipliers = value.to_be_bytes().map(|m| m as i8);
+            let mut parts = row[columns].chunks_exact_mut(CORRELATED_AT_ONCE);
+            for part in &mut parts {
+                if let Ok(part) = part.try_into() {
+                    correlate(part, multipliers);
+                }
             }
+            let rest = parts.into_remainder();
+            let mut part = [0; CORRELATED_AT_ONCE];
+            part[..rest.len()].copy_from_slice(rest);
+            correlate(&mut part, multipliers);
+            rest.copy_from_slice(&part[..rest.len()]);
         }
+    }
+}
+
+const CORRELATED_AT_ONCE: usize = 8;
+
+/// Not inlined, because the compiler finds better vector instructions for it on its own.
+#[inline(never)]
+fn correlate(pixels: &mut [u32; CORRELATED_AT_ONCE], multipliers: [i8; 4]) {
+    let [_, red_to_blue, green_to_blue, green_to_red] = multipliers.map(i32::from);
+    // Taking the values from the top byte of a number keeps their sign.
+    let delta = |multiplier: i32, value: u32| ((multiplier * (value as i32 >> 24)) >> 5) as u32;
+    for p in pixels {
+        let green = *p << 16;
+        let red = (*p >> 16).wrapping_add(delta(green_to_red, green)) & 0xff;
+        let blue = p
+            .wrapping_add(delta(green_to_blue, green))
+            .wrapping_add(delta(red_to_blue, red << 24));
+        *p = *p & 0xff00_ff00 | red << 16 | blue & 0xff;
     }
 }
 
@@ -117,13 +162,21 @@ pub fn look_up_colors(packed: &[u32], width: usize, palette: &[u32]) -> Vec<u32>
     let index_bits = 8 >> packing;
     let mask = (1 << index_bits) - 1;
     let packed_width = width.div_ceil(1 << packing);
-    let mut output = Vec::with_capacity(packed.len() / packed_width * width);
-    for row in packed.chunks_exact(packed_width) {
-        let end = output.len() + width;
-        for &p in row {
-            let byte = green(p);
-            let count = (end - output.len()).min(1 << packing);
-            output.extend((0..count).map(|i| colors[byte >> (i * index_bits) & mask]));
+    let mut output = vec![0; packed.len() / packed_width * width];
+    let rows = output.chunks_exact_mut(width);
+    for (out, row) in rows.zip(packed.chunks_exact(packed_width)) {
+        if packing == 0 {
+            for (out, &p) in out.iter_mut().zip(row) {
+                *out = colors[green(p)];
+            }
+            continue;
+        }
+        for (out, &p) in out.chunks_mut(1 << packing).zip(row) {
+            let mut indices = green(p);
+            for out in out {
+                *out = colors[indices & mask];
+                indices >>= index_bits;
+            }
         }
     }
     output

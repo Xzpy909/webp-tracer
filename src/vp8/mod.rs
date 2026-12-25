@@ -5,6 +5,7 @@ mod bool_writer;
 mod costs;
 mod dct;
 mod encoder;
+mod lanes;
 mod loop_filter;
 mod perception;
 mod predict;
@@ -307,6 +308,7 @@ struct Neighbours {
 }
 
 /// Reads the size of a coefficient that is larger than one.
+#[inline(always)]
 fn read_large_value(bits: &mut BoolReader, p: &[u8; 11]) -> i32 {
     if !bits.read(p[3]) {
         return if !bits.read(p[4]) {
@@ -336,12 +338,21 @@ const ZIGZAG: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 1
 /// Which probabilities the coefficient at each place in that order uses.
 const BANDS: [usize; 16] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7];
 
+/// The probabilities for one type of block: for each place in the file and one after the last, by
+/// the size of the coefficient before.
+type Places = [[[u8; 11]; 3]; 17];
+
+/// Lists the probabilities by place instead of by band, which saves a lookup for each coefficient.
+fn spread_bands(probabilities: &CoefficientProbabilities) -> [Places; 4] {
+    probabilities.map(|bands| std::array::from_fn(|at| bands[BANDS.get(at).copied().unwrap_or(0)]))
+}
+
 /// Reads the coefficients of a block from number `first` on.
 ///
 /// Returns the number after the last one in the file, or `first` when there are none.
 fn read_coefficients(
     bits: &mut BoolReader,
-    bands: &[[[u8; 11]; 3]; 8],
+    places: &Places,
     neighbours_with_coefficients: usize,
     steps: [i32; 2],
     first: usize,
@@ -351,7 +362,7 @@ fn read_coefficients(
     let mut local = bits.clone();
     let end = read_all(
         &mut local,
-        bands,
+        places,
         neighbours_with_coefficients,
         steps,
         first,
@@ -364,16 +375,15 @@ fn read_coefficients(
 #[inline(always)]
 fn read_all(
     bits: &mut BoolReader,
-    bands: &[[[u8; 11]; 3]; 8],
+    places: &Places,
     neighbours_with_coefficients: usize,
     steps: [i32; 2],
     first: usize,
     block: &mut Block,
 ) -> usize {
-    let mut context = neighbours_with_coefficients;
+    let mut p = &places[first][neighbours_with_coefficients];
     let mut at = first;
     while at < 16 {
-        let mut p = &bands[BANDS[at]][context];
         if !bits.read(p[0]) {
             return at;
         }
@@ -382,13 +392,15 @@ fn read_all(
             if at == 16 {
                 return 16;
             }
-            p = &bands[BANDS[at]][0];
+            p = &places[at][0];
         }
+        let next = &places[at + 1];
         let value = if bits.read(p[2]) {
-            context = 2;
-            read_large_value(bits, p)
+            let value = read_large_value(bits, p);
+            p = &next[2];
+            value
         } else {
-            context = 1;
+            p = &next[1];
             1
         };
         let value = bits.read_sign(value);
@@ -411,11 +423,12 @@ impl Residual {
         !self.has_ac && self.coefficients[0] == 0
     }
 
-    fn add_to(&self, pixels: &mut [u8], stride: usize) {
+    /// Adds the pixels that the coefficients stand for to the block that starts at `at`.
+    fn add_to(&self, work: &mut Workspace, at: usize) {
         if self.has_ac {
-            add_inverse_dct(&self.coefficients, pixels, stride);
+            add_inverse_dct(&self.coefficients, work, at);
         } else if self.coefficients[0] != 0 {
-            add_dc(self.coefficients[0], pixels, stride);
+            add_dc(self.coefficients[0], work, at);
         }
     }
 }
@@ -423,15 +436,16 @@ impl Residual {
 /// The residuals of a macroblock: 16 blocks of luma, then 4 for each chroma channel.
 type Residuals = [Residual; 24];
 
+/// Reads the residuals of a macroblock. All of them have to be empty before.
 fn read_residuals(
     bits: &mut BoolReader,
-    probabilities: &CoefficientProbabilities,
+    probabilities: &[Places; 4],
     steps: &Steps,
     has_luma_dc: bool,
     top: &mut Neighbours,
     left: &mut Neighbours,
-) -> Residuals {
-    let mut residuals = [Residual::default(); 24];
+    residuals: &mut Residuals,
+) {
     let (luma, chroma) = residuals.split_at_mut(16);
     let (first, luma_type) = if has_luma_dc {
         // The first coefficients of all the luma blocks are transformed once more.
@@ -483,22 +497,21 @@ fn read_residuals(
             }
         }
     }
-    residuals
 }
 
 /// Copies the pixels around a block into the workspace.
 ///
 /// Outside the image, everything above is 127 and everything to the left is 129.
-fn load_edges(work: &mut Workspace, plane: &Plane, x: usize, y: usize, size: usize) {
+fn load_edges<const SIZE: usize>(work: &mut Workspace, plane: &Plane, x: usize, y: usize) {
     let at = y * plane.stride + x;
     if y > 0 {
         let above = at - plane.stride;
-        work[1..=size].copy_from_slice(&plane.pixels[above..above + size]);
+        work[1..=SIZE].copy_from_slice(&plane.pixels[above..above + SIZE]);
         work[0] = if x > 0 { plane.pixels[above - 1] } else { 129 };
     } else {
-        work[..=size + 4].fill(127);
+        work[..=SIZE + 4].fill(127);
     }
-    for row in 0..size {
+    for row in 0..SIZE {
         work[(row + 1) * STRIDE] = if x > 0 {
             plane.pixels[at + row * plane.stride - 1]
         } else {
@@ -526,11 +539,10 @@ fn load_top_right(work: &mut Workspace, luma: &Plane, x: usize, y: usize) {
     }
 }
 
-fn store_block(work: &Workspace, plane: &mut Plane, x: usize, y: usize, size: usize) {
-    let start = y * plane.stride + x;
-    let rows = plane.pixels[start..].chunks_mut(plane.stride);
-    for (to, from) in rows.zip(work.chunks_exact(STRIDE).skip(1)).take(size) {
-        to[..size].copy_from_slice(&from[1..=size]);
+fn store_block<const SIZE: usize>(work: &Workspace, plane: &mut Plane, x: usize, y: usize) {
+    for row in 0..SIZE {
+        let from = &work[ORIGIN + row * STRIDE..][..SIZE];
+        plane.pixels[(y + row) * plane.stride + x..][..SIZE].copy_from_slice(from);
     }
 }
 
@@ -552,13 +564,13 @@ fn reconstruct(
 
     let (x, y) = (mb_x * 16, mb_y * 16);
     let luma = &mut planes[0];
-    load_edges(&mut work, luma, x, y, 16);
+    load_edges::<16>(&mut work, luma, x, y);
     let luma_residuals = residuals.map(|r| &r[..16]).unwrap_or_default();
     match &macroblock.luma {
         LumaMode::Whole(mode) => {
-            predict(&mut work, 16, *mode, has_top, has_left);
+            predict::<16>(&mut work, *mode, has_top, has_left);
             for (i, residual) in luma_residuals.iter().enumerate() {
-                residual.add_to(&mut work[block_offset(i, 4)..], STRIDE);
+                residual.add_to(&mut work, block_offset(i, 4));
             }
         }
         LumaMode::Blocks(modes) => {
@@ -567,24 +579,24 @@ fn reconstruct(
                 let at = block_offset(i, 4);
                 predict_block(&mut work, at, mode);
                 if let Some(residual) = luma_residuals.get(i) {
-                    residual.add_to(&mut work[at..], STRIDE);
+                    residual.add_to(&mut work, at);
                 }
             }
         }
     }
-    store_block(&work, luma, x, y, 16);
+    store_block::<16>(&work, luma, x, y);
 
     let (x, y) = (mb_x * 8, mb_y * 8);
     for (channel, plane) in planes[1..].iter_mut().enumerate() {
-        load_edges(&mut work, plane, x, y, 8);
-        predict(&mut work, 8, macroblock.chroma, has_top, has_left);
+        load_edges::<8>(&mut work, plane, x, y);
+        predict::<8>(&mut work, macroblock.chroma, has_top, has_left);
         if let Some(residuals) = residuals {
             let blocks = &residuals[16 + 4 * channel..][..4];
             for (i, residual) in blocks.iter().enumerate() {
-                residual.add_to(&mut work[block_offset(i, 2)..], STRIDE);
+                residual.add_to(&mut work, block_offset(i, 2));
             }
         }
-        store_block(&work, plane, x, y, 8);
+        store_block::<8>(&work, plane, x, y);
     }
 }
 
@@ -638,6 +650,7 @@ pub fn decode_frame(data: &[u8]) -> Result<[Plane; 3], DecodeError> {
             *value = bits.read_number(8) as u8;
         }
     }
+    let probabilities = spread_bands(&probabilities);
     let skip_probability = bits.read_flag().then(|| bits.read_number(8) as u8);
     if bits.is_overrun() {
         return Err(DecodeError::Truncated);
@@ -652,6 +665,7 @@ pub fn decode_frame(data: &[u8]) -> Result<[Plane; 3], DecodeError> {
     let mut strengths = Vec::with_capacity(mbs_wide * mbs_high);
     let mut top_modes = vec![[BlockMode::Dc; 4]; mbs_wide];
     let mut top_neighbours = vec![Neighbours::default(); mbs_wide];
+    let mut residuals = [Residual::default(); 24];
     for mb_y in 0..mbs_high {
         let tokens = &mut partitions[mb_y % partition_count];
         let mut left_modes = [BlockMode::Dc; 4];
@@ -666,7 +680,7 @@ pub fn decode_frame(data: &[u8]) -> Result<[Plane; 3], DecodeError> {
             );
             let has_luma_dc = matches!(macroblock.luma, LumaMode::Whole(_));
             let top = &mut top_neighbours[mb_x];
-            let residuals = if macroblock.has_no_coefficients {
+            let has_residuals = if macroblock.has_no_coefficients {
                 for side in [top, &mut left] {
                     *side = Neighbours {
                         // Only macroblocks that have this level change its state.
@@ -674,27 +688,31 @@ pub fn decode_frame(data: &[u8]) -> Result<[Plane; 3], DecodeError> {
                         ..Neighbours::default()
                     };
                 }
-                None
+                false
             } else {
-                let steps = &steps[macroblock.segment];
-                Some(read_residuals(
+                read_residuals(
                     tokens,
                     &probabilities,
-                    steps,
+                    &steps[macroblock.segment],
                     has_luma_dc,
                     top,
                     &mut left,
-                ))
-                .filter(|r| r.iter().any(|r| !r.is_empty()))
+                    &mut residuals,
+                );
+                residuals.iter().any(|r| !r.is_empty())
             };
             if bits.is_overrun() || tokens.is_overrun() {
                 return Err(DecodeError::Truncated);
             }
-            reconstruct(&mut planes, mb_x, mb_y, &macroblock, residuals.as_ref());
+            let used = has_residuals.then_some(&residuals);
+            reconstruct(&mut planes, mb_x, mb_y, &macroblock, used);
+            if !macroblock.has_no_coefficients {
+                residuals.fill(Residual::default());
+            }
 
             let level = segments.apply(filter.level, segments.filter_levels[macroblock.segment]);
             let mut strength = filter.strength(level, !has_luma_dc);
-            strength.inner_edges |= residuals.is_some();
+            strength.inner_edges |= has_residuals;
             strengths.push(strength);
         }
     }
