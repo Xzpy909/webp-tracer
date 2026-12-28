@@ -1,0 +1,21 @@
+webp-tracer
+Copyright (c) 2026 xzpy
+https://github.com/Xzpy909/webp-tracer
+
+Licensed under either the MIT license (LICENSE-MIT) or the Apache License,
+Version 2.0 (LICENSE-APACHE), at your option.
+
+Outside sources
+---------------
+
+libwebp
+https://chromium.googlesource.com/webm/libwebp
+Copyright (c) 2010, Google Inc. All rights reserved.
+The constant tables in src/vp8/tables.rs have their values taken from libwebp,
+and the quality curve in src/vp8/encoder.rs follows it. Its license, which has
+to stay with copies of webp-tracer, is in LICENSE-LIBWEBP.
+
+ColorVideoVDP
+https://github.com/gfxdisp/ColorVideoVDP
+The formulas in src/vp8/perception.rs have the shape of those in this model of
+human vision. The numbers were then adjusted for webp-tracer.

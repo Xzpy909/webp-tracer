@@ -131,3 +131,6 @@ MIT or Apache 2.0, at your option. The code is original. The constant tables of 
 are the ones that its specification (RFC 6386) defines, with the values taken from libwebp.
 The curve from quality to quantizer also follows libwebp,
 whose notice is in `LICENSE-LIBWEBP`.
+
+Copyright (c) 2026 xzpy. `NOTICE` lists the outside sources that the project uses. Keep it and
+`LICENSE-LIBWEBP` with copies of webp-tracer.
